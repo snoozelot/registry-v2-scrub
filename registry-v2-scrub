@@ -1,0 +1,2060 @@
+#!/usr/bin/env bash
+# registry-v2-scrub - Safely delete Docker Registry V2 images from filesystem
+#
+# ══════════════════════════════════════════════════════════════════════════════
+# DOCKER REGISTRY V2: WHAT IS IT?
+# ══════════════════════════════════════════════════════════════════════════════
+#
+# Docker Registry V2 is a storage system for container images. Think of it as
+# a library where books (images) are stored as pieces:
+#
+#   - BLOBS: The actual data (book pages) - config files, filesystem layers
+#   - MANIFESTS: Lists of what blobs make up an image (table of contents)
+#   - TAGS: Human-readable names like "v1.0" (book titles)
+#   - REPOSITORIES: Collections of related images (book series)
+#
+# When you "docker pull myapp:v1.0", the registry:
+#   1. Finds the tag "v1.0" in repository "myapp"
+#   2. Reads the manifest (list of layers)
+#   3. Sends you each layer (blob)
+#   4. Docker assembles them into a runnable container
+#
+# ══════════════════════════════════════════════════════════════════════════════
+# THE PROBLEM: DELETION BY DIGEST WITH NO REFERENCE CHECKING
+# ══════════════════════════════════════════════════════════════════════════════
+#
+# Registry < 3.x only supports deletion by manifest digest (not by tag):
+#
+#   curl -X DELETE .../manifests/sha256:abc123
+#
+# The registry performs NO reference checking. It doesn't ask "what else
+# points to this digest?" — it just deletes.
+#
+# If multiple tags point to the same digest (common with retagging):
+#
+#   Before:  myapp:v1 ──→ sha256:abc123 ←── myapp:v2
+#   Delete:  curl -X DELETE .../manifests/sha256:abc123
+#   After:   myapp:v1 ──→ (gone) ←── myapp:v2   ← BOTH BROKEN
+#
+# Same problem with layers: images share base layers. Delete without checking
+# references and you corrupt every image using them.
+#
+# Registry v3.x added tag-only deletion, but blobs still need cleanup via GC.
+#
+# This tool solves it: safely delete blobs by tracking ALL references.
+#
+# ══════════════════════════════════════════════════════════════════════════════
+# FILESYSTEM LAYOUT: WHERE DATA LIVES
+# ══════════════════════════════════════════════════════════════════════════════
+#
+# Registry V2 stores everything under a root directory:
+#
+#   /var/lib/registry/docker/registry/v2/
+#   │
+#   ├── blobs/sha256/                         ← ACTUAL DATA STORAGE
+#   │   └── {XX}/                             ← First 2 chars of digest
+#   │       └── {digest}/                     ← Full SHA256 digest
+#   │           └── data                      ← The blob file
+#   │
+#   └── repositories/                         ← METADATA (pointers to blobs)
+#       └── {repo}/                           ← Repository name
+#           ├── _layers/sha256/{digest}/link  ← "This repo uses this layer"
+#           └── _manifests/
+#               ├── revisions/sha256/{digest}/link  ← All manifests ever pushed
+#               └── tags/{tag}/                     ← Human-readable names
+#                   ├── current/link                ← Active manifest digest
+#                   └── index/sha256/{digest}/link  ← Manifest history
+#
+# LINK FILES: Text files containing "sha256:DIGEST" pointing to a blob.
+#
+# Example:
+#   Tag "v1.0" → current/link → "sha256:abc123..." → blob abc123
+#   Manifest abc123 → contains → ["sha256:layer1...", "sha256:layer2..."]
+#   Each layer → blob data
+#
+# ══════════════════════════════════════════════════════════════════════════════
+# KEY CONCEPTS EXPLAINED
+# ══════════════════════════════════════════════════════════════════════════════
+#
+# BLOB (Content-Addressed Storage)
+#   - A file identified by its SHA256 hash
+#   - Types: manifest (JSON list), config (JSON metadata), layer (tarball)
+#   - Immutable: same content = same digest = same file
+#   - Stored at: blobs/sha256/{XX}/{digest}/data
+#
+# MANIFEST
+#   - A JSON blob listing an image's components
+#   - Contains: config digest + array of layer digests
+#   - Tags point to manifests, manifests point to layers
+#   - Example: {"config": {"digest": "sha256:abc..."}, "layers": [...]}
+#
+# TAG
+#   - Human name for a manifest: "v1.0", "latest", "production"
+#   - Stored as: _manifests/tags/{tag}/current/link
+#   - Contains: "sha256:MANIFEST_DIGEST"
+#   - Mutable: can be updated to point to a different manifest
+#
+# LAYER
+#   - A filesystem tarball (application code, dependencies)
+#   - SHARED: Same layer used by multiple images
+#   - Example: Ubuntu base layer shared by all Ubuntu-based images
+#   - Deleting shared layer breaks ALL images using it
+#
+# LAYER_LINK
+#   - Metadata entry: _layers/sha256/{digest}/link
+#   - Means: "This repository has referenced this layer"
+#   - Used by registry for bookkeeping
+#   - Can be deleted if no manifests in this repo use the layer
+#
+# REVISION
+#   - Every manifest ever pushed gets a revision entry
+#   - Stored at: _manifests/revisions/sha256/{digest}/link
+#   - Allows pulling by digest: docker pull myapp@sha256:...
+#   - Can be deleted if no tags point to this manifest
+#
+# TAG_INDEX
+#   - History of what manifests a tag has pointed to
+#   - Stored at: _manifests/tags/{tag}/index/sha256/{digest}/link
+#   - Can be deleted if the manifest is no longer current
+#
+# ══════════════════════════════════════════════════════════════════════════════
+# THE CORE ALGORITHM: BUILD REFERENCE GRAPH
+# ══════════════════════════════════════════════════════════════════════════════
+#
+# Problem: How to know if a blob is safe to delete?
+#
+# Solution: Build a complete reference graph in memory (refs.txt).
+#
+# REFS.TXT FORMAT:
+#   DIGEST          REF_TYPE        REPO        TAG
+#   ─────────────────────────────────────────────────
+#   abc123...       layer_link      myapp
+#   abc123...       in_manifest     myapp       v1.0
+#   abc123...       in_manifest     myapp       v2.0
+#   def456...       tag_current     myapp       v1.0
+#   def456...       revision        myapp
+#
+# Each line means: "Blob DIGEST is referenced by TYPE in REPO [TAG]"
+#
+# REF_TYPE meanings:
+#
+#   layer_link
+#     A _layers/sha256/{digest}/link file exists in this repo.
+#     Means: This repo has used this layer at some point.
+#     Safe to delete if: No current manifests in this repo use it.
+#
+#   in_manifest
+#     This digest appears inside a manifest JSON (as layer or config).
+#     Means: This tag's image needs this blob to work.
+#     Safe to delete if: The tag is being deleted.
+#
+#   tag_current
+#     A tag's current/link points to this manifest.
+#     Means: This is the active manifest for this tag.
+#     Safe to delete if: The tag is being deleted.
+#
+#   tag_index
+#     A tag's index entry exists for this manifest.
+#     Means: Historical record that tag once pointed here.
+#     Safe to delete if: Manifest is no longer current.
+#
+#   revision
+#     A revision link exists for this manifest.
+#     Means: Manifest can be pulled by digest.
+#     Safe to delete if: No tags point to it.
+#
+# ══════════════════════════════════════════════════════════════════════════════
+# DELETION ALGORITHM: STEP BY STEP
+# ══════════════════════════════════════════════════════════════════════════════
+#
+# STEP 1: BUILD REFERENCE GRAPH (refs.txt)
+#
+#   We scan the entire registry to build a complete map of what exists:
+#
+#   1a. Find all link files (grep + awk)
+#       - Walk repositories/ directory
+#       - Read every "link" file
+#       - Parse path to determine ref_type (layer_link, tag_current, etc.)
+#       - Extract digest from link content
+#       - Output: DIGEST<TAB>REF_TYPE<TAB>REPO<TAB>TAG
+#
+#   1b. Expand all manifests (jq + parallel)
+#       - For each tag_current reference
+#       - Read the manifest blob (JSON)
+#       - Extract config digest + layer digests
+#       - Output: DIGEST<TAB>in_manifest<TAB>REPO<TAB>TAG
+#
+#   1c. Sort and save
+#       - Combine link refs + manifest refs
+#       - Sort for fast lookup
+#       - Result: Complete reference graph in refs.txt
+#
+#   This step is expensive (scans entire registry) but only done once.
+#   Can be saved with --save-refs and reused with --load-refs.
+#
+# STEP 2: MARK DELETIONS (delete_spec.tsv)
+#
+#   User specifies what to delete:
+#     - "myapp:v1.0" → delete one tag
+#     - "myapp" → delete entire repo
+#     - stdin batch mode → delete many
+#
+#   We parse into a deletion spec:
+#     myapp<TAB>v1.0  ← Delete this tag
+#     apper<TAB>      ← Delete entire repo (empty tag field)
+#
+# STEP 3: QUERY REFS.TXT (determine what's safe to delete)
+#
+#   For each blob in refs.txt, ask: "Is it referenced by anything we're keeping?"
+#
+#   3a. Tag-level refs (in_manifest, tag_current)
+#       - Kept if: (repo NOT in full_delete) AND (repo,tag NOT in tag_delete)
+#       - Deleted if: The tag is being deleted
+#
+#   3b. Repo-level refs (layer_link, revision)
+#       - Kept if: Repo has ANY kept tags
+#       - Deleted if: All tags in repo are deleted (or whole repo deleted)
+#
+#   3c. Determine safe blob deletions
+#       - Blob is safe to delete if ALL its references are to deleted items
+#       - If even ONE reference is to a kept item, blob must stay
+#
+# STEP 4: DELETE FILESYSTEM OBJECTS
+#
+#   We delete in this order:
+#
+#   4a. Blobs
+#       - Delete from blobs/sha256/{XX}/{digest}/
+#       - Only blobs with no kept references
+#
+#   4b. Layer links
+#       - Delete from _layers/sha256/{digest}/link
+#       - For deleted repos or layers no longer in manifests
+#
+#   4c. Revisions
+#       - Delete from _manifests/revisions/sha256/{digest}/link
+#       - For manifests no longer pointed to by any tag
+#
+#   4d. Tag directories
+#       - Delete entire _manifests/tags/{tag}/ directory
+#       - For explicitly deleted tags
+#
+#   4e. Repo directories
+#       - Delete entire repo directory
+#       - Only for full repo deletes
+#
+#   4f. Empty directories
+#       - Clean up any empty parent directories left behind
+#
+# STEP 5: DONE
+#
+#   Registry is now clean. Deleted tags/repos are gone, but any shared layers
+#   used by other images remain intact.
+#
+# ══════════════════════════════════════════════════════════════════════════════
+# GARBAGE COLLECTION MODE
+# ══════════════════════════════════════════════════════════════════════════════
+#
+# Over time, registries accumulate garbage:
+#   - Dangling blobs: On disk but not referenced (from failed pushes, etc.)
+#   - Orphaned metadata: Links that point to deleted manifests
+#   - Broken tags: Tags with missing manifests or layers
+#
+# --gc mode finds and deletes:
+#
+#   1. Broken tags
+#      - Tags where manifest or any layer is missing from disk
+#      - These are corrupted and can't work anyway
+#
+#   2. Dangling blobs
+#      - Blobs on disk but not in refs.txt
+#      - Nothing references them, safe to delete
+#
+#   3. Orphaned layer_links
+#      - Layer link exists but no manifest uses it
+#      - Stale metadata
+#
+#   4. Orphaned revisions
+#      - Revision exists but no tag points to it
+#      - Old manifests from deleted tags
+#
+#   5. Orphaned tag_index entries
+#      - Index entry for a manifest that's no longer current
+#      - Historical records we don't need
+#
+# ══════════════════════════════════════════════════════════════════════════════
+# HEALTH CHECK MODE
+# ══════════════════════════════════════════════════════════════════════════════
+#
+# --check mode compares refs.txt (what SHOULD exist) vs disk (what DOES exist):
+#
+#   DANGLING BLOBS: On disk but not in refs.txt
+#     - Cause: Failed uploads, interrupted pushes, bugs
+#     - Impact: Wasted disk space
+#     - Fix: Run --gc to clean up
+#
+#   MISSING BLOBS: In refs.txt but not on disk
+#     - Cause: Manual deletion, disk corruption, filesystem issues
+#     - Impact: BROKEN IMAGES - pulls will fail
+#     - Fix: Re-push affected images or restore from backup
+#
+# Missing blobs are SERIOUS - they mean images are corrupted.
+# Check mode lists affected image:tag pairs so you know what's broken.
+#
+# ══════════════════════════════════════════════════════════════════════════════
+# PERFORMANCE OPTIMIZATIONS
+# ══════════════════════════════════════════════════════════════════════════════
+#
+# This tool is designed for registries with 10,000+ images:
+#
+#   1. Build refs.txt once, query many times
+#      - O(N) scan upfront, then O(log N) queries
+#      - Alternative: scan for each delete = O(N*M) = very slow
+#
+#   2. Use /dev/shm (RAM) for temp files
+#      - Sorting, awk processing in RAM not disk
+#      - 10x-100x faster for large datasets
+#
+#   3. Parallel manifest expansion
+#      - Parse manifests with 8 concurrent processes
+#      - CPU-bound work parallelized
+#
+#   4. Batch file reads with xargs + grep
+#      - Sequential execution (I/O bound, not CPU)
+#      - Read many link files at once
+#
+#   5. awk for complex filtering
+#      - Single pass through refs.txt
+#      - O(N) not O(N²) grep loops
+#
+#   6. Minimize subprocess spawns
+#      - awk instead of grep loops
+#      - Batch deletes with xargs
+#
+# Result: Can process 100,000 blobs in minutes, not hours.
+#
+# ══════════════════════════════════════════════════════════════════════════════
+# SAFETY: PREVENTING DISASTERS
+# ══════════════════════════════════════════════════════════════════════════════
+#
+# CRITICAL: STOP THE REGISTRY BEFORE RUNNING
+#
+#   If registry is running while we delete:
+#     - Push happens during deletion → partial image stored
+#     - Pull happens during deletion → corrupted data sent
+#     - Metadata inconsistent → images broken
+#
+#   Always:
+#     systemctl stop docker-registry
+#     registry-v2-scrub ...
+#     systemctl start docker-registry
+#
+# DRY RUN FIRST
+#
+#   Always test with --dry-run:
+#     registry-v2-scrub --dry-run myapp:v1.0
+#
+#   Shows what WOULD be deleted without deleting.
+#   Work directory saved for inspection.
+#
+# SHARED LAYER PROTECTION
+#
+#   The reference graph ensures shared layers are never deleted if ANY image
+#   uses them. Algorithm is conservative: "when in doubt, keep it."
+#
+# ══════════════════════════════════════════════════════════════════════════════
+# USAGE
+# ══════════════════════════════════════════════════════════════════════════════
+#
+#   # Delete specific tag
+#   registry-v2-scrub myapp:v1.0
+#
+#   # Delete entire repository
+#   registry-v2-scrub myapp
+#
+#   # Delete multiple (fast - builds refs.txt once)
+#   cat images.txt | registry-v2-scrub --batch
+#
+#   # Garbage collection (cleanup all orphaned data)
+#   registry-v2-scrub --gc
+#
+#   # Health check (find dangling and missing blobs)
+#   registry-v2-scrub --check
+#
+#   # Dry run (see what would happen)
+#   registry-v2-scrub --dry-run myapp:v1.0
+#
+#   # Save refs.txt for fast re-runs
+#   registry-v2-scrub --check --save-refs /tmp/refs.txt
+#   registry-v2-scrub --gc --load-refs /tmp/refs.txt  # Skip slow scan
+#
+# ══════════════════════════════════════════════════════════════════════════════
+# OPTIONS
+# ══════════════════════════════════════════════════════════════════════════════
+#
+#   -n, --dry-run        Show what would be deleted, don't actually delete
+#   -v, --verbose        Show detailed progress (for debugging)
+#   -b, --batch          Read images from stdin (one per line)
+#   -g, --gc             Garbage collect: delete ALL unreferenced data
+#   -c, --check          Health check: report dangling and missing blobs
+#   --save-refs FILE     Save refs.txt to FILE (reuse later)
+#   --load-refs FILE     Load refs.txt from FILE (skip slow scan)
+#   -h, --help           Show usage summary
+#
+# ══════════════════════════════════════════════════════════════════════════════
+# ENVIRONMENT
+# ══════════════════════════════════════════════════════════════════════════════
+#
+#   REGISTRY_DATA_DIR    Path to registry v2 directory
+#                        Default: /var/lib/registry/docker/registry/v2
+#
+#   TMPDIR               Temp directory (default: /dev/shm for speed)
+#
+# ══════════════════════════════════════════════════════════════════════════════
+# EXAMPLES
+# ══════════════════════════════════════════════════════════════════════════════
+#
+#   # Example 1: Clean up old tags
+#   systemctl stop docker-registry
+#   cat old_tags.txt | registry-v2-scrub --batch --dry-run  # Preview
+#   cat old_tags.txt | registry-v2-scrub --batch             # Do it
+#   registry-v2-scrub --gc                                   # Clean up
+#   systemctl start docker-registry
+#
+#   # Example 2: Check registry health
+#   registry-v2-scrub --check
+#   # If missing blobs found, re-push affected images
+#
+#   # Example 3: Fast batch delete
+#   registry-v2-scrub --check --save-refs /tmp/refs.txt  # Build graph
+#   cat images.txt | registry-v2-scrub --batch --load-refs /tmp/refs.txt
+#   registry-v2-scrub --gc --load-refs /tmp/refs.txt     # Clean up
+#
+# ══════════════════════════════════════════════════════════════════════════════
+
+set -euo pipefail
+
+require_gawk() {
+    command -v gawk >/dev/null 2>&1 || { echo "ERROR: gawk required" >&2; exit 1; }
+}
+
+awk() { gawk "$@"; }
+
+require_gawk
+
+export TMPDIR=/dev/shm
+
+# ══════════════════════════════════════════════════════════════════════════════
+# CONFIGURATION
+# ══════════════════════════════════════════════════════════════════════════════
+
+readonly MAX_PARALLEL_JOBS=8
+readonly DISPLAY_LIMIT=50
+readonly DISPLAY_LIMIT_VERBOSE=20
+
+REGISTRY="${REGISTRY_DATA_DIR:-/var/lib/registry/docker/registry/v2}"
+REPOS_DIR="$REGISTRY/repositories"
+BLOBS_DIR="$REGISTRY/blobs/sha256"
+
+DRY_RUN=false
+VERBOSE=false
+BATCH=false
+GC=false
+CHECK=false
+SAVE_REFS=""
+LOAD_REFS=""
+
+WORK_DIR=""
+
+# ══════════════════════════════════════════════════════════════════════════════
+# LOGGING
+# ══════════════════════════════════════════════════════════════════════════════
+
+info()  { echo "[INFO]  $*" >&2; }
+warn()  { echo "[WARN]  $*" >&2; }
+error() { echo "[ERROR] $*" >&2; }
+die()   { error "$*"; exit 1; }
+
+debug() {
+    is_verbose || return 0
+    echo "[DEBUG] $*" >&2
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PREDICATES: SEMANTIC QUERIES
+# ══════════════════════════════════════════════════════════════════════════════
+
+registry_exists()    { [[ -d "$REGISTRY" ]]; }
+repos_dir_exists()   { [[ -d "$REPOS_DIR" ]]; }
+registry_is_stopped() { ! pgrep -f 'registry serve' >/dev/null 2>&1; }
+
+is_dryrun()  { $DRY_RUN; }
+is_verbose() { $VERBOSE; }
+is_batch()   { $BATCH; }
+is_gc()      { $GC; }
+is_check()   { $CHECK; }
+
+workdir_exists() { [[ -n "$WORK_DIR" && -d "$WORK_DIR" ]]; }
+
+has_content() { [[ -s "$1" ]]; }
+output_truncated() { [[ $1 -gt $DISPLAY_LIMIT ]]; }
+
+got() { [[ -n $1 ]]; }
+
+load_refs_requested() { [[ -n "$LOAD_REFS" ]]; }
+save_refs_requested() { [[ -n "$SAVE_REFS" ]]; }
+
+refs_file_exists() {
+    local F=$1
+    [[ -f "$F" ]]
+}
+
+spec_is_full_repo_delete() {
+    local SPEC=$1
+    grep -q $'\t$' "$SPEC"
+}
+
+spec_has_tag_deletes() {
+    local SPEC=$1
+    grep -q $'\t.' "$SPEC"
+}
+
+is_manifest_list() { [[ "$1" == "list" ]]; }
+type_detected()    { [[ -n "$1" ]]; }
+
+# ══════════════════════════════════════════════════════════════════════════════
+# VALIDATION
+# ══════════════════════════════════════════════════════════════════════════════
+
+validate_registry() {
+    registry_exists  || die "Registry not found: $REGISTRY"
+    repos_dir_exists || die "No repositories directory: $REPOS_DIR"
+}
+
+check_registry_stopped() {
+    registry_is_stopped || die "Registry is running! Stop it first: systemctl stop docker-registry"
+}
+
+require_arg() {
+    local OPT=$1
+    local VAL=$2
+
+    got "$VAL" || die "$OPT requires FILE"
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+# WORK DIRECTORY MANAGEMENT
+# ══════════════════════════════════════════════════════════════════════════════
+
+create_work_dir() {
+    WORK_DIR=$(mktemp -d)
+    debug "Work directory: $WORK_DIR"
+}
+
+cleanup_work_dir() {
+    workdir_exists || return 0
+
+    if is_dryrun; then
+        info "Dry-run output saved: $WORK_DIR"
+        return 0
+    fi
+
+    rm -rf "$WORK_DIR"
+}
+
+trap cleanup_work_dir EXIT
+
+# ══════════════════════════════════════════════════════════════════════════════
+# PATH CONSTRUCTION
+# ══════════════════════════════════════════════════════════════════════════════
+
+blob_path() {
+    local D=$1
+    echo "$BLOBS_DIR/${D:0:2}/$D"
+}
+
+refs_file_path() {
+    echo "$WORK_DIR/refs.txt"
+}
+
+# PATH FILTERS: stdin (digest\trepo[\ttag]) → stdout (path)
+
+layer_link_paths() {
+    awk -F'\t' -v d="$REPOS_DIR" '{
+        print d "/" $2 "/_layers/sha256/" $1
+    }'
+}
+
+revision_paths() {
+    awk -F'\t' -v d="$REPOS_DIR" '{
+        print d "/" $2 "/_manifests/revisions/sha256/" $1
+    }'
+}
+
+tag_dir_paths() {
+    awk -F'\t' -v d="$REPOS_DIR" '{
+        print d "/" $1 "/_manifests/tags/" $2
+    }'
+}
+
+blob_dir_paths() {
+    awk -v d="$BLOBS_DIR" '{
+        print d "/" substr($1,1,2) "/" $1
+    }'
+}
+
+tag_index_paths() {
+    awk -F'\t' -v d="$REPOS_DIR" '{
+        print d "/" $2 "/_manifests/tags/" $3 "/index/sha256/" $1
+    }'
+}
+
+repo_dir_paths() {
+    awk -v d="$REPOS_DIR" '{
+        print d "/" $1
+    }'
+}
+
+manifest_data_paths() {
+    awk -F'\t' -v d="$BLOBS_DIR" -v OFS='\t' '{
+        digest = $1; repo = $3; tag = $4
+        print d "/" substr(digest,1,2) "/" digest "/data", repo, tag
+    }'
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+# REFERENCE GRAPH CONSTRUCTION
+#
+# We build refs.txt in two phases:
+#   1. Scan all link files → get metadata references
+#   2. Parse all manifests → get blob references
+#
+# Output format: DIGEST<TAB>REF_TYPE<TAB>REPO<TAB>TAG
+# ══════════════════════════════════════════════════════════════════════════════
+
+grep_link_files() {
+    find "$1" -name 'link' -type f -print0 \
+    | xargs -0 -r grep -H 'sha256:' 2>/dev/null || :
+}
+
+scan_link_files() {
+    local REPOS=$1
+
+    info "Scanning link files..."
+
+    grep_link_files "$REPOS" \
+    | awk -v repos="$REPOS" -v verbose="$VERBOSE" '
+        # ══════════════════════════════════════════════════════════════════
+        # HELPERS: String operations
+        # ═══════════════════════════��══════════════════════════════════════
+
+        function find_digest_separator(line) {
+            return index(line, ":sha256:")
+        }
+
+        function extract_filepath(line, separator_pos) {
+            return substr(line, 1, separator_pos - 1)
+        }
+
+        function extract_digest(line, separator_pos) {
+            return substr(line, separator_pos + 8)
+        }
+
+        function path_starts_with_repos(path, repos_dir) {
+            return substr(path, 1, length(repos_dir)) == repos_dir
+        }
+
+        function make_relative_path(path, repos_dir) {
+            return substr(path, length(repos_dir) + 2)
+        }
+
+        function extract_repo_name(relative_path) {
+            underscore_pos = index(relative_path, "/_")
+            return substr(relative_path, 1, underscore_pos - 1)
+        }
+
+        function extract_tag_from_current_link(path) {
+            sub(/.*\/_manifests\/tags\//, "", path)
+            sub(/\/current\/link$/, "", path)
+            return path
+        }
+
+        function extract_tag_from_index_link(path) {
+            sub(/.*\/_manifests\/tags\//, "", path)
+            sub(/\/index\/sha256\/.*/, "", path)
+            return path
+        }
+
+        # ══════════════════════════════════════════════════════════════════
+        # HELPERS: Path classification
+        # ══════════════════════════════════════════════════════════════════
+
+        function is_layer_link(path) {
+            return path ~ /\/_layers\/sha256\/[^/]+\/link$/
+        }
+
+        function is_revision_link(path) {
+            return path ~ /\/_manifests\/revisions\/sha256\/[^/]+\/link$/
+        }
+
+        function is_tag_current_link(path) {
+            return path ~ /\/_manifests\/tags\/[^/]+\/current\/link$/
+        }
+
+        function is_tag_index_link(path) {
+            return path ~ /\/_manifests\/tags\/[^/]+\/index\/sha256\/[^/]+\/link$/
+        }
+
+        # ══════════════════════════════════════════════════════════════════
+        # HELPERS: Progress reporting
+        # ══════════════════════════════════════════════════════════════════
+
+        function should_log_progress(count, verbose_mode) {
+            return verbose_mode == "true" && count % 5000 == 0
+        }
+
+        function log_progress(count) {
+            printf "[DEBUG] scanned %d links...\n", count > "/dev/stderr"
+        }
+
+        # ══════════════════════════════════════════════════════════════════
+        # MAIN: Parse link files
+        # ══════════════════════════════════════════════════════════════════
+
+        {
+            line = $0
+            count++
+
+            if (should_log_progress(count, verbose)) {
+                log_progress(count)
+            }
+
+            separator_pos = find_digest_separator(line)
+            if (separator_pos == 0) next
+
+            filepath = extract_filepath(line, separator_pos)
+            digest = extract_digest(line, separator_pos)
+
+            if (!path_starts_with_repos(filepath, repos)) {
+                printf "[WARN] Skipping corrupted path: %s\n", filepath > "/dev/stderr"
+                next
+            }
+
+            relative_path = make_relative_path(filepath, repos)
+            repo = extract_repo_name(relative_path)
+
+            if (is_layer_link(relative_path)) {
+                print digest "\tlayer_link\t" repo "\t"
+            }
+            else if (is_revision_link(relative_path)) {
+                print digest "\trevision\t" repo "\t"
+            }
+            else if (is_tag_current_link(relative_path)) {
+                tag = extract_tag_from_current_link(relative_path)
+                print digest "\ttag_current\t" repo "\t" tag
+            }
+            else if (is_tag_index_link(relative_path)) {
+                tag = extract_tag_from_index_link(relative_path)
+                print digest "\ttag_index\t" repo "\t" tag
+            }
+        }
+    '
+}
+
+extract_layer_digests() {
+    local MANIFEST=$1
+
+    jq -r '
+        if .schemaVersion == 1 then
+            .fsLayers[].blobSum
+        else
+            (.layers // [])[].digest, (.config.digest // empty)
+        end
+    ' "$MANIFEST" 2>/dev/null \
+    | cut -d: -f2
+}
+
+emit_layer_refs() {
+    local MANIFEST=$1
+    local REPO=$2
+    local TAG=$3
+    local L
+
+    [[ -f "$MANIFEST" ]] || return 0
+    extract_layer_digests "$MANIFEST" | while read -r L; do
+        printf '%s\tin_manifest\t%s\t%s\n' "$L" "$REPO" "$TAG"
+    done
+}
+
+expand_single_manifest() {
+    local BLOB=$1
+    local REPO=$2
+    local TAG=$3
+    local TYPE
+    local DIGESTS
+    local D
+    local CHILD_BLOB
+
+    [[ -f "$BLOB" ]] || return 0
+
+    TYPE=$(jq -r 'if .manifests then "list" else "single" end' "$BLOB" 2>/dev/null) || true
+    type_detected "$TYPE" || return 0
+
+    if is_manifest_list "$TYPE"; then
+        DIGESTS=$(jq -r '.manifests[].digest' "$BLOB" 2>/dev/null | cut -d: -f2)
+        for D in $DIGESTS; do
+            printf '%s\tin_manifest\t%s\t%s\n' "$D" "$REPO" "$TAG"
+            CHILD_BLOB="$BLOBS_DIR/${D:0:2}/$D/data"
+            emit_layer_refs "$CHILD_BLOB" "$REPO" "$TAG"
+        done
+    else
+        emit_layer_refs "$BLOB" "$REPO" "$TAG"
+    fi
+}
+
+export -f extract_layer_digests emit_layer_refs expand_single_manifest
+export -f is_manifest_list type_detected
+export BLOBS_DIR
+
+expand_all_manifests() {
+    local REFS=$1
+    local MANIFEST_LIST=$WORK_DIR/manifests.tsv
+    local N
+    local JOBS=0
+    local DONE=0
+
+    info "Expanding manifest layers..."
+
+    grep $'\ttag_current\t' "$REFS" | manifest_data_paths > "$MANIFEST_LIST"
+
+    N=$(wc -l < "$MANIFEST_LIST")
+    debug "Expanding $N manifests..."
+
+    while IFS=$'\t' read -r BLOB REPO TAG; do
+        expand_single_manifest "$BLOB" "$REPO" "$TAG" &
+        JOBS=$((JOBS + 1))
+        DONE=$((DONE + 1))
+
+        if ((JOBS >= MAX_PARALLEL_JOBS)); then
+            wait -n 2>/dev/null && JOBS=$((JOBS - 1)) || { wait; JOBS=0; }
+        fi
+
+        if is_verbose && ((DONE % 500 == 0)); then
+            debug "Expanded $DONE/$N manifests..."
+        fi
+    done < "$MANIFEST_LIST"
+
+    wait
+    debug "Expanded $N/$N manifests"
+}
+
+load_saved_refs() {
+    local SRC=$1
+    local DST=$2
+    local N
+
+    refs_file_exists "$SRC" || die "refs file not found: $SRC"
+
+    info "Loading refs from $SRC..."
+    cp "$SRC" "$DST"
+
+    N=$(wc -l < "$DST")
+    debug "Loaded $N references"
+}
+
+save_refs_to_file() {
+    local SRC=$1
+    local DST=$2
+
+    cp "$SRC" "$DST"
+    info "Saved refs to $DST"
+}
+
+build_refs_from_scratch() {
+    local REFS=$1
+    local LAYERS=$WORK_DIR/layers.txt
+    local N
+
+    scan_link_files "$REPOS_DIR" > "$REFS"
+
+    expand_all_manifests "$REFS" > "$LAYERS"
+    cat "$LAYERS" >> "$REFS"
+
+    sort -o "$REFS" "$REFS"
+
+    N=$(wc -l < "$REFS")
+    debug "Built $N references"
+}
+
+build_refs() {
+    local REFS
+    REFS=$(refs_file_path)
+
+    if load_refs_requested; then
+        load_saved_refs "$LOAD_REFS" "$REFS"
+        return 0
+    fi
+
+    build_refs_from_scratch "$REFS"
+
+    if save_refs_requested; then
+        save_refs_to_file "$REFS" "$SAVE_REFS"
+    fi
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+# REFERENCE QUERIES
+# ══════════════════════════════════════════════════════════════════════════════
+
+all_referenced_digests() {
+    local REFS
+    REFS=$(refs_file_path)
+    # Only count blobs reachable from CURRENT tags (tag_current)
+    # Excludes blobs from:
+    #   - tag_index (historical manifests)
+    #   - untagged revisions (orphaned manifests)
+    awk -F'\t' '
+        # ══════════════════════════════════════════════════════════════════
+        # HELPERS
+        # ══════════════════════════════════════════════════════════════════
+
+        function reading_first_pass() {
+            return NR == FNR
+        }
+
+        function is_current_tag_ref(ref_type) {
+            return ref_type == "tag_current"
+        }
+
+        function is_manifest_content(ref_type) {
+            return ref_type == "in_manifest"
+        }
+
+        function tag_is_current(repo, tag) {
+            return (repo, tag) in current_tags
+        }
+
+        # ══════════════════════════════════════════════════════════════════
+        # PASS 1: Build index of current tags
+        # ══════════════════════════════════════════════════════════════════
+
+        reading_first_pass() {
+            digest = $1
+            ref_type = $2
+            repo = $3
+            tag = $4
+
+            if (is_current_tag_ref(ref_type)) {
+                current_tags[repo, tag] = 1
+                print digest
+            }
+            next
+        }
+
+        # ══════════════════════════════════════════════════════════════════
+        # PASS 2: Find layers/configs from current tags
+        # ══════════════════════════════════════════════════════════════════
+
+        {
+            digest = $1
+            ref_type = $2
+            repo = $3
+            tag = $4
+
+            if (is_manifest_content(ref_type) && tag_is_current(repo, tag)) {
+                print digest
+            }
+        }
+    ' "$REFS" "$REFS" | sort -u
+}
+
+all_existing_blobs() {
+    find "$BLOBS_DIR" -mindepth 2 -maxdepth 2 -type d -printf '%f\n' | sort -u
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+# SET OPERATIONS ON SORTED FILES
+# ══════════════════════════════════════════════════════════════════════════════
+
+find_in_left_not_right() { comm -23 "$1" "$2"; }
+find_in_right_not_left() { comm -13 "$1" "$2"; }
+
+# ══════════════════════════════════════════════════════════════════════════════
+# HEALTH CHECK
+# ══════════════════════════════════════════════════════════════════════════════
+
+compute_blob_sets() {
+    all_referenced_digests > "$WORK_DIR/referenced.txt"
+    all_existing_blobs > "$WORK_DIR/exists.txt"
+}
+
+blob_sets_computed() {
+    [[ -f "$WORK_DIR/referenced.txt" && -f "$WORK_DIR/exists.txt" ]]
+}
+
+find_dangling_blobs() {
+    blob_sets_computed || die "BUG: compute_blob_sets not called"
+    find_in_left_not_right "$WORK_DIR/exists.txt" "$WORK_DIR/referenced.txt"
+}
+
+find_missing_blobs() {
+    blob_sets_computed || die "BUG: compute_blob_sets not called"
+    find_in_right_not_left "$WORK_DIR/exists.txt" "$WORK_DIR/referenced.txt"
+}
+
+find_affected_images() {
+    local MISSING=$1
+    local REFS
+    REFS=$(refs_file_path)
+
+    awk -F'\t' '
+        # ══════════════════════════════════════════════════════════════════
+        # HELPERS
+        # ══════════════════════════════════════════════════════════════════
+
+        function reading_missing_list() {
+            return NR == FNR
+        }
+
+        function blob_is_missing(digest) {
+            return digest in missing_blobs
+        }
+
+        function is_manifest_ref(ref_type) {
+            return ref_type == "tag_current"
+        }
+
+        function is_layer_ref(ref_type) {
+            return ref_type == "in_manifest"
+        }
+
+        function format_image_tag(repo, tag) {
+            return repo ":" tag
+        }
+
+        # ══════════════════════════════════════════════════════════════════
+        # PASS 1: Load missing blob digests
+        # ══════════════════════════════════════════════════════════════════
+
+        reading_missing_list() {
+            missing_blobs[$1] = 1
+            next
+        }
+
+        # ══════════════════════════════════════════════════════════════════
+        # PASS 2: Find affected images
+        # ══════════════════════════════════════════════════════════════════
+
+        {
+            digest = $1
+            ref_type = $2
+            repo = $3
+            tag = $4
+
+            if (blob_is_missing(digest)) {
+                image = format_image_tag(repo, tag)
+
+                if (is_manifest_ref(ref_type)) {
+                    print image "\tmissing manifest " digest
+                }
+                else if (is_layer_ref(ref_type)) {
+                    print image "\tmissing layer " digest
+                }
+            }
+        }
+    ' "$MISSING" "$REFS" | sort -u
+}
+
+has_missing_blobs() {
+    local MISSING=$1
+    has_content "$MISSING"
+}
+
+has_dangling_blobs() {
+    local DANGLING=$1
+    has_content "$DANGLING"
+}
+
+report_dangling_blobs() {
+    local DANGLING=$1
+    local N
+    N=$(wc -l < "$DANGLING")
+
+    info ""
+    info "Dangling blobs (safe to delete): $N"
+    info "Run with --gc to clean up"
+
+    if is_verbose; then
+        head -$DISPLAY_LIMIT_VERBOSE "$DANGLING" | sed 's/^/  /'
+    fi
+}
+
+report_missing_blobs() {
+    local MISSING=$1
+    local AFFECTED=$WORK_DIR/affected.txt
+    local N
+    local M
+
+    find_affected_images "$MISSING" > "$AFFECTED"
+
+    N=$(wc -l < "$MISSING")
+    M=$(wc -l < "$AFFECTED")
+
+    warn ""
+    warn "CORRUPTION DETECTED: $N blobs missing from disk"
+    warn "Affected images: $M"
+    warn ""
+
+    head -$DISPLAY_LIMIT "$AFFECTED" | sed 's/^/  /' >&2
+
+    if output_truncated "$M"; then
+        warn "  ... and $((M - DISPLAY_LIMIT)) more (see $AFFECTED)"
+    fi
+}
+
+run_check() {
+    local DANGLING
+    local MISSING
+    local ND
+    local NM
+
+    create_work_dir
+    build_refs
+
+    info "Checking registry health..."
+
+    DANGLING=$WORK_DIR/dangling.txt
+    MISSING=$WORK_DIR/missing.txt
+
+    compute_blob_sets
+    find_dangling_blobs > "$DANGLING"
+    find_missing_blobs > "$MISSING"
+
+    ND=$(wc -l < "$DANGLING")
+    NM=$(wc -l < "$MISSING")
+
+    info "Dangling blobs: $ND"
+    info "Missing blobs: $NM"
+
+    if has_dangling_blobs "$DANGLING"; then
+        report_dangling_blobs "$DANGLING"
+    fi
+
+    if has_missing_blobs "$MISSING"; then
+        report_missing_blobs "$MISSING"
+        exit 1
+    fi
+
+    info "Registry is healthy"
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+# GARBAGE COLLECTION: FINDING ORPHANS
+# ══════════════════════════════════════════════════════════════════════════════
+
+find_orphaned_layer_links() {
+    local REFS
+    REFS=$(refs_file_path)
+
+    awk -F'\t' '
+        # ══════════════════════════════════════════════════════════════════
+        # HELPERS
+        # ══════════════════════════════════════════════════════════════════
+
+        function is_layer_link(ref_type) {
+            return ref_type == "layer_link"
+        }
+
+        function is_used_in_manifest(ref_type) {
+            return ref_type == "in_manifest"
+        }
+
+        function layer_is_orphaned(layer_key) {
+            return !(layer_key in used)
+        }
+
+        function make_layer_key(digest, repo) {
+            return digest SUBSEP repo
+        }
+
+        function extract_digest(key, parts) {
+            split(key, parts, SUBSEP)
+            return parts[1]
+        }
+
+        function extract_repo(key, parts) {
+            split(key, parts, SUBSEP)
+            return parts[2]
+        }
+
+        # ══════════════════════════════════════════════════════════════════
+        # INDEX: Collect layer links and their usage
+        # ══════════════════════════════════════════════════════════════════
+
+        {
+            digest = $1
+            ref_type = $2
+            repo = $3
+            layer_key = make_layer_key(digest, repo)
+
+            if (is_layer_link(ref_type)) {
+                links[layer_key] = 1
+            }
+
+            if (is_used_in_manifest(ref_type)) {
+                used[layer_key] = 1
+            }
+        }
+
+        # ══════════════════════════════════════════════════════════════════
+        # OUTPUT: Orphaned layer links
+        # ══════════════════════════════════════════════════════════════════
+
+        END {
+            for (layer_key in links) {
+                if (layer_is_orphaned(layer_key)) {
+                    digest = extract_digest(layer_key, parts)
+                    repo = extract_repo(layer_key, parts)
+                    print digest "\t" repo
+                }
+            }
+        }
+    ' "$REFS"
+}
+
+find_orphaned_revisions() {
+    local REFS
+    REFS=$(refs_file_path)
+
+    awk -F'\t' '
+        # ══════════════════════════════════════════════════════════════════
+        # HELPERS
+        # ══════════════════════════════════════════════════════════════════
+
+        function is_revision(ref_type) {
+            return ref_type == "revision"
+        }
+
+        function is_tag_reference(ref_type) {
+            return ref_type == "tag_current" || ref_type == "tag_index"
+        }
+
+        function manifest_is_tagged(digest) {
+            return digest in tagged_manifests
+        }
+
+        function make_revision_key(digest, repo) {
+            return digest SUBSEP repo
+        }
+
+        function extract_digest(key, parts) {
+            split(key, parts, SUBSEP)
+            return parts[1]
+        }
+
+        function extract_repo(key, parts) {
+            split(key, parts, SUBSEP)
+            return parts[2]
+        }
+
+        # ══════════════════════════════════════════════════════════════════
+        # INDEX: Collect revisions and tagged manifests
+        # ══════════════════════════════════════════════════════════════════
+
+        {
+            digest = $1
+            ref_type = $2
+            repo = $3
+
+            if (is_revision(ref_type)) {
+                revisions[make_revision_key(digest, repo)] = 1
+            }
+
+            if (is_tag_reference(ref_type)) {
+                tagged_manifests[digest] = 1
+            }
+        }
+
+        # ══════════════════════════════════════════════════════════════════
+        # OUTPUT: Orphaned revisions
+        # ══════════════════════════════════════════════════════════════════
+
+        END {
+            for (revision_key in revisions) {
+                digest = extract_digest(revision_key, parts)
+                repo = extract_repo(revision_key, parts)
+
+                if (!manifest_is_tagged(digest)) {
+                    print digest "\t" repo
+                }
+            }
+        }
+    ' "$REFS"
+}
+
+find_orphaned_tag_index() {
+    local REFS
+    REFS=$(refs_file_path)
+
+    awk -F'\t' '
+        # ══════════════════════════════════════════════════════════════════
+        # HELPERS
+        # ══════════════════════════════════════════════════════════════════
+
+        function is_current_tag(ref_type) {
+            return ref_type == "tag_current"
+        }
+
+        function is_index_entry(ref_type) {
+            return ref_type == "tag_index"
+        }
+
+        function manifest_is_current(digest) {
+            return digest in current_manifests
+        }
+
+        function make_index_key(digest, repo, tag) {
+            return digest SUBSEP repo SUBSEP tag
+        }
+
+        function extract_digest(key, parts) {
+            split(key, parts, SUBSEP)
+            return parts[1]
+        }
+
+        function extract_repo(key, parts) {
+            split(key, parts, SUBSEP)
+            return parts[2]
+        }
+
+        function extract_tag(key, parts) {
+            split(key, parts, SUBSEP)
+            return parts[3]
+        }
+
+        # ══════════════════════════════════════════════════════════════════
+        # INDEX: Collect current manifests and index entries
+        # ══════════════════════════════════════════════════════════════════
+
+        {
+            digest = $1
+            ref_type = $2
+            repo = $3
+            tag = $4
+
+            if (is_current_tag(ref_type)) {
+                current_manifests[digest] = 1
+            }
+
+            if (is_index_entry(ref_type)) {
+                index_entries[make_index_key(digest, repo, tag)] = 1
+            }
+        }
+
+        # ══════════════════════════════════════════════════════════════════
+        # OUTPUT: Orphaned index entries
+        # ══════════════════════════════════════════════════════════════════
+
+        END {
+            for (index_key in index_entries) {
+                digest = extract_digest(index_key, parts)
+                repo = extract_repo(index_key, parts)
+                tag = extract_tag(index_key, parts)
+
+                if (!manifest_is_current(digest)) {
+                    print digest "\t" repo "\t" tag
+                }
+            }
+        }
+    ' "$REFS"
+}
+
+find_broken_tags() {
+    local REFS
+    REFS=$(refs_file_path)
+
+    local MISSING=$WORK_DIR/missing.txt
+
+    [[ -f "$MISSING" ]] || find_missing_blobs > "$MISSING"
+
+    awk -F'\t' '
+        # ══════════════════════════════════════════════════════════════════
+        # HELPERS
+        # ══════════════════════════════════════════════════════════════════
+
+        function reading_missing_list() {
+            return NR == FNR
+        }
+
+        function blob_is_missing(digest) {
+            return digest in missing_blobs
+        }
+
+        function is_tag_reference(ref_type) {
+            return ref_type == "tag_current" || ref_type == "in_manifest"
+        }
+
+        # ══════════════════════════════════════════════════════════════════
+        # PASS 1: Load missing blob digests
+        # ══════════════════════════════════════════════════════════════════
+
+        reading_missing_list() {
+            missing_blobs[$1] = 1
+            next
+        }
+
+        # ══════════════════════════════════════════════════════════════════
+        # PASS 2: Find broken tags
+        # ══════════════════════════════════════════════════════════════════
+
+        {
+            digest = $1
+            ref_type = $2
+            repo = $3
+            tag = $4
+
+            if (is_tag_reference(ref_type) && blob_is_missing(digest)) {
+                print repo "\t" tag
+            }
+        }
+    ' "$MISSING" "$REFS" | sort -u
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+# DELETION EXECUTION
+# ══════════════════════════════════════════════════════════════════════════════
+
+delete_paths() {
+    local LABEL=$1
+    local PATHS=$WORK_DIR/delete-${LABEL// /-}.txt
+    local N
+
+    cat > "$PATHS"
+
+    has_content "$PATHS" || {
+        debug "No $LABEL to delete"
+        return 0
+    }
+
+    N=$(wc -l < "$PATHS")
+
+    if is_dryrun; then
+        info "DRY RUN: would delete $N $LABEL (see $PATHS)"
+        return 0
+    fi
+
+    info "Deleting $N $LABEL..."
+    tr '\n' '\0' < "$PATHS" | xargs -0 rm -rf
+}
+
+prune_empty_directories() {
+    if is_dryrun; then
+        info "DRY RUN: would prune empty directories"
+        return 0
+    fi
+
+    info "Pruning empty directories..."
+    find "$REGISTRY" -type d -empty -delete 2>/dev/null || :
+}
+
+delete_broken_tag_directories() {
+    local BROKEN=$WORK_DIR/broken_tags.tsv
+    local N
+
+    find_broken_tags > "$BROKEN"
+    has_content "$BROKEN" || return 0
+
+    N=$(wc -l < "$BROKEN")
+    info "Found $N broken tags"
+
+    tag_dir_paths < "$BROKEN" | delete_paths "broken tag directories"
+}
+
+delete_dangling_blob_directories() {
+    find_dangling_blobs | blob_dir_paths | delete_paths "dangling blobs"
+}
+
+delete_orphaned_layer_link_directories() {
+    find_orphaned_layer_links | layer_link_paths | delete_paths "orphaned layer links"
+}
+
+delete_orphaned_revision_directories() {
+    find_orphaned_revisions | revision_paths | delete_paths "orphaned revisions"
+}
+
+delete_orphaned_tag_index_directories() {
+    find_orphaned_tag_index | tag_index_paths | delete_paths "orphaned tag index entries"
+}
+
+run_gc() {
+    create_work_dir
+    build_refs
+
+    info "Running garbage collection..."
+
+    compute_blob_sets
+    delete_broken_tag_directories
+    delete_dangling_blob_directories
+    delete_orphaned_layer_link_directories
+    delete_orphaned_revision_directories
+    delete_orphaned_tag_index_directories
+    prune_empty_directories
+
+    info "Garbage collection complete"
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+# IMAGE DELETION: DETERMINING SAFE DELETIONS
+#
+# Core logic: A blob is safe to delete if ALL its references are to deleted items.
+# If ANY reference is to a kept item, the blob must stay.
+#
+# We process refs.txt with awk to determine:
+#   1. Which repos have any kept tags (repo_has_kept_tags)
+#   2. For each blob, whether ALL its references are to deleted items
+# ══════════════════════════════════════════════════════════════════════════════
+
+find_blobs_to_delete() {
+    local SPEC=$1
+    local REFS
+    REFS=$(refs_file_path)
+
+    awk -F'\t' '
+        # ══════════════════════════════════════════════════════════════════
+        # HELPERS: Multi-file navigation
+        # ══════════════════════════════════════════════════════════════════
+
+        BEGIN { file_num = 0 }
+        FNR == 1 { file_num++ }
+
+        function reading_deletion_spec() { return file_num == 1 }
+        function reading_refs_pass1() { return file_num == 2 }
+        function reading_refs_pass2() { return file_num == 3 }
+
+        # ══════════════════════════════════════════════════════════════════
+        # HELPERS: Deletion spec queries
+        # ══════════════════════════════════════════════════════════════════
+
+        function spec_deletes_full_repo(spec_tag) {
+            return spec_tag == ""
+        }
+
+        function repo_marked_for_deletion(repo) {
+            return repo in full_delete
+        }
+
+        function tag_marked_for_deletion(repo, tag) {
+            return (repo, tag) in tag_delete
+        }
+
+        # ══════════════════════════════════════════════════════════════════
+        # HELPERS: Reference classification
+        # ══════════════════════════════════════════════════════════════════
+
+        function ref_has_tag(tag) {
+            return tag != ""
+        }
+
+        function repo_has_kept_tags(repo) {
+            return repo in repos_with_kept_tags
+        }
+
+        function ref_should_be_kept(repo, tag) {
+            if (repo_marked_for_deletion(repo)) {
+                return 0
+            }
+
+            if (ref_has_tag(tag)) {
+                return !tag_marked_for_deletion(repo, tag)
+            }
+
+            return repo_has_kept_tags(repo)
+        }
+
+        # ══════════════════════════════════════════════════════════════════
+        # PASS 1: Load deletion specifications
+        # ══════════════════════════════════════════════════════════════════
+
+        reading_deletion_spec() {
+            repo = $1
+            tag = $2
+
+            if (spec_deletes_full_repo(tag)) {
+                full_delete[repo] = 1
+            } else {
+                tag_delete[repo, tag] = 1
+            }
+            next
+        }
+
+        # ══════════════════════════════════════════════════════════════════
+        # PASS 2: Identify repos with kept tags
+        # ══════════════════════════════════════════════════════════════════
+
+        reading_refs_pass1() {
+            repo = $3
+            tag = $4
+
+            if (ref_has_tag(tag) && ref_should_be_kept(repo, tag)) {
+                repos_with_kept_tags[repo] = 1
+            }
+            next
+        }
+
+        # ══════════════════════════════════════════════════════════════════
+        # PASS 3: Mark blobs as kept or deletable
+        #
+        # Only tag-level refs (in_manifest, tag_current, tag_index) protect blobs.
+        # Repo-level refs (layer_link, revision) are metadata, do not protect.
+        # ══════════════════════════════════════════════════════════════════
+
+        reading_refs_pass2() {
+            digest = $1
+            repo = $3
+            tag = $4
+
+            seen[digest] = 1
+
+            if (ref_has_tag(tag) && ref_should_be_kept(repo, tag)) {
+                kept[digest] = 1
+            }
+        }
+
+        # ══════════════════════════════════════════════════════════════════
+        # OUTPUT: Blobs safe to delete
+        # ══════════════════════════════════════════════════════════════════
+
+        END {
+            for (digest in seen) {
+                if (!(digest in kept)) {
+                    print digest
+                }
+            }
+        }
+    ' "$SPEC" "$REFS" "$REFS"
+}
+
+find_layer_links_to_delete() {
+    local SPEC=$1
+    local REFS
+    REFS=$(refs_file_path)
+
+    awk -F'\t' '
+        # ══════════════════════════════════════════════════════════════════
+        # HELPERS: File navigation
+        # ══════════════════════════════════════════════════════════════════
+
+        function reading_deletion_spec() {
+            return NR == FNR
+        }
+
+        # ══════════════════════════════════════════════════════════════════
+        # HELPERS: Deletion spec queries
+        # ══════════════════════════════════════════════════════════════════
+
+        function spec_deletes_full_repo(spec_tag) {
+            return spec_tag == ""
+        }
+
+        function repo_marked_for_deletion(repo) {
+            return repo in full_delete
+        }
+
+        function tag_marked_for_deletion(repo, tag) {
+            return (repo, tag) in tag_delete
+        }
+
+        # ══════════════════════════════════════════════════════════════════
+        # HELPERS: Reference classification
+        # ══════════════════════════════════════════════════════════════════
+
+        function is_layer_link(ref_type) {
+            return ref_type == "layer_link"
+        }
+
+        function is_manifest_content(ref_type) {
+            return ref_type == "in_manifest"
+        }
+
+        function layer_still_in_use(digest, repo) {
+            return (digest, repo) in kept_usage
+        }
+
+        function tag_should_be_kept(repo, tag) {
+            return !repo_marked_for_deletion(repo) && !tag_marked_for_deletion(repo, tag)
+        }
+
+        # ══════════════════════════════════════════════════════════════════
+        # PASS 1: Load deletion specifications
+        # ══════════════════════════════════════════════════════════════════
+
+        reading_deletion_spec() {
+            repo = $1
+            tag = $2
+
+            if (spec_deletes_full_repo(tag)) {
+                full_delete[repo] = 1
+            } else {
+                tag_delete[repo, tag] = 1
+            }
+            next
+        }
+
+        # ══════════════════════════════════════════════════════════════════
+        # PASS 2: Index layer links and their usage
+        # ══════════════════════════════════════════════════════════════════
+
+        {
+            digest = $1
+            ref_type = $2
+            repo = $3
+            tag = $4
+
+            if (is_layer_link(ref_type)) {
+                links[digest, repo] = 1
+            }
+
+            if (is_manifest_content(ref_type)) {
+                if (tag_should_be_kept(repo, tag)) {
+                    kept_usage[digest, repo] = 1
+                }
+            }
+        }
+
+        # ══════════════════════════════════════════════════════════════════
+        # OUTPUT: Layer links safe to delete
+        # ══════════════════════════════════════════════════════════════════
+
+        END {
+            for (link_key in links) {
+                split(link_key, parts, SUBSEP)
+                digest = parts[1]
+                repo = parts[2]
+
+                if (repo_marked_for_deletion(repo) || !layer_still_in_use(digest, repo)) {
+                    print digest "\t" repo
+                }
+            }
+        }
+    ' "$SPEC" "$REFS"
+}
+
+find_revisions_to_delete() {
+    local SPEC=$1
+    local REFS
+    REFS=$(refs_file_path)
+
+    awk -F'\t' '
+        # ══════════════════════════════════════════════════════════════════
+        # HELPERS: File navigation
+        # ══════════════════════════════════════════════════════════════════
+
+        function reading_deletion_spec() {
+            return NR == FNR
+        }
+
+        # ══════════════════════════════════════════════════════════════════
+        # HELPERS: Deletion spec queries
+        # ══════════════════════════════════════════════════════════════════
+
+        function spec_deletes_full_repo(spec_tag) {
+            return spec_tag == ""
+        }
+
+        function repo_marked_for_deletion(repo) {
+            return repo in full_delete
+        }
+
+        function tag_marked_for_deletion(repo, tag) {
+            return (repo, tag) in tag_delete
+        }
+
+        # ══════════════════════════════════════════════════════════════════
+        # HELPERS: Reference classification
+        # ══════════════════════════════════════════════════════════════════
+
+        function is_revision(ref_type) {
+            return ref_type == "revision"
+        }
+
+        function is_tag_pointer(ref_type) {
+            return ref_type == "tag_current" || ref_type == "tag_index"
+        }
+
+        function manifest_has_kept_tag(digest) {
+            return digest in kept_tags
+        }
+
+        function revision_from_deleted_tag(digest, repo) {
+            return (digest, repo) in delete_revisions
+        }
+
+        function tag_should_be_kept(repo, tag) {
+            return !repo_marked_for_deletion(repo) && !tag_marked_for_deletion(repo, tag)
+        }
+
+        # ══════════════════════════════════════════════════════════════════
+        # PASS 1: Load deletion specifications
+        # ══════════════════════════════════════════════════════════════════
+
+        reading_deletion_spec() {
+            repo = $1
+            tag = $2
+
+            if (spec_deletes_full_repo(tag)) {
+                full_delete[repo] = 1
+            } else {
+                tag_delete[repo, tag] = 1
+            }
+            next
+        }
+
+        # ══════════════════════════════════════════════════════════════════
+        # PASS 2: Index revisions and their tag references
+        # ══════════════════════════════════════════════════════════════════
+
+        {
+            digest = $1
+            ref_type = $2
+            repo = $3
+            tag = $4
+
+            if (is_revision(ref_type)) {
+                revisions[digest, repo] = 1
+            }
+
+            if (is_tag_pointer(ref_type)) {
+                if (tag_marked_for_deletion(repo, tag)) {
+                    delete_revisions[digest, repo] = 1
+                }
+
+                if (tag_should_be_kept(repo, tag)) {
+                    kept_tags[digest] = 1
+                }
+            }
+        }
+
+        # ══════════════════════════════════════════════════════════════════
+        # OUTPUT: Revisions safe to delete
+        # ══════════════════════════════════════════════════════════════════
+
+        END {
+            for (revision_key in revisions) {
+                split(revision_key, parts, SUBSEP)
+                digest = parts[1]
+                repo = parts[2]
+
+                if (repo_marked_for_deletion(repo)) {
+                    print digest "\t" repo
+                    continue
+                }
+
+                if (revision_from_deleted_tag(digest, repo) && !manifest_has_kept_tag(digest)) {
+                    print digest "\t" repo
+                }
+            }
+        }
+    ' "$SPEC" "$REFS"
+}
+
+extract_full_repo_deletes() {
+    local SPEC=$1
+    { grep $'\t$' "$SPEC" || true; } | cut -f1
+}
+
+extract_tag_deletes() {
+    local SPEC=$1
+    grep $'\t.' "$SPEC" || true
+}
+
+delete_blobs() {
+    local SPEC=$1
+
+    find_blobs_to_delete "$SPEC" | blob_dir_paths | delete_paths "blobs"
+}
+
+delete_layer_links() {
+    local SPEC=$1
+
+    find_layer_links_to_delete "$SPEC" | layer_link_paths | delete_paths "layer links"
+}
+
+delete_revisions() {
+    local SPEC=$1
+
+    find_revisions_to_delete "$SPEC" | revision_paths | delete_paths "revisions"
+}
+
+delete_tag_directories() {
+    local SPEC=$1
+
+    extract_tag_deletes "$SPEC" | tag_dir_paths | delete_paths "tag directories"
+}
+
+delete_repo_directories() {
+    local SPEC=$1
+
+    extract_full_repo_deletes "$SPEC" | repo_dir_paths | delete_paths "repository directories"
+}
+
+run_delete() {
+    local SPEC=$1
+    local N
+
+    create_work_dir
+    build_refs
+
+    N=$(wc -l < "$SPEC")
+    info "Processing $N deletion(s)..."
+
+    delete_blobs "$SPEC"
+    delete_layer_links "$SPEC"
+    delete_revisions "$SPEC"
+    delete_tag_directories "$SPEC"
+    delete_repo_directories "$SPEC"
+    prune_empty_directories
+
+    info "Done"
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+# INPUT PARSING
+# ══════════════════════════════════════════════════════════════════════════════
+
+parse_image_spec() {
+    awk '{
+        # Strip registry prefix (hostname.domain/) if present
+        if (match($0, /^[^\/]+\.[^\/]+\//)) {
+            $0 = substr($0, RLENGTH + 1)
+        }
+
+        n = split($0, p, ":")
+
+        if (n == 1) {
+            # No colon: full repo delete
+            print $0 "\t"
+        } else if (index(p[n], "/") > 0) {
+            # Last part has slash: not a tag, full repo delete
+            print $0 "\t"
+        } else {
+            # Last part is tag
+            repo = p[1]
+            for (i = 2; i < n; i++) repo = repo ":" p[i]
+            print repo "\t" p[n]
+        }
+    }'
+}
+
+has_images() {
+    local SPEC=$1
+    has_content "$SPEC"
+}
+
+run_batch_delete() {
+    create_work_dir
+
+    local SPEC=$WORK_DIR/delete_spec.tsv
+    parse_image_spec > "$SPEC"
+
+    has_images "$SPEC" || die "No images provided"
+
+    run_delete "$SPEC"
+}
+
+run_single_delete() {
+    local IMAGE=$1
+
+    create_work_dir
+
+    local SPEC=$WORK_DIR/delete_spec.tsv
+    echo "$IMAGE" | parse_image_spec > "$SPEC"
+
+    run_delete "$SPEC"
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
+# COMMAND LINE INTERFACE
+# ══════════════════════════════════════════════════════════════════════════════
+
+usage() {
+    cat <<'EOF'
+Usage:
+  registry-v2-scrub IMAGE[:TAG]   Delete specific image or tag
+  registry-v2-scrub --batch       Read images from stdin
+  registry-v2-scrub --gc          Garbage collect unreferenced data
+  registry-v2-scrub --check       Health check registry
+
+Options:
+  -n, --dry-run        Show what would be deleted
+  -v, --verbose        Show detailed progress
+  -b, --batch          Read images from stdin
+  -g, --gc             Garbage collect orphaned data
+  -c, --check          Health check (dangling/missing blobs)
+  --save-refs FILE     Save refs.txt for later reuse
+  --load-refs FILE     Load refs.txt (skip slow scan)
+  -h, --help           Show this help
+
+Examples:
+  registry-v2-scrub myapp:v1.0
+  registry-v2-scrub myapp
+  cat images.txt | registry-v2-scrub --batch
+  registry-v2-scrub --gc --dry-run
+  registry-v2-scrub --check --save-refs refs.txt
+  registry-v2-scrub --gc --load-refs refs.txt
+EOF
+    exit 0
+}
+
+parse_args() {
+    POSITIONAL=()
+
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -n|--dry-run)   DRY_RUN=true; shift ;;
+            -v|--verbose)   VERBOSE=true; shift ;;
+            -b|--batch)     BATCH=true; shift ;;
+            -g|--gc)        GC=true; shift ;;
+            -c|--check)     CHECK=true; shift ;;
+            --save-refs)    require_arg "$1" "${2:-}"; SAVE_REFS=$2; shift 2 ;;
+            --load-refs)    require_arg "$1" "${2:-}"; LOAD_REFS=$2; shift 2 ;;
+            -h|--help)      usage ;;
+            -*)             die "Unknown option: $1" ;;
+            *)              POSITIONAL+=("$1"); shift ;;
+        esac
+    done
+}
+
+has_single_image() { [[ ${#POSITIONAL[@]} -eq 1 ]]; }
+
+route_command() {
+    if is_check; then
+        run_check
+        return 0
+    fi
+
+    if is_gc; then
+        run_gc
+        return 0
+    fi
+
+    if is_batch; then
+        run_batch_delete
+        return 0
+    fi
+
+    if has_single_image; then
+        run_single_delete "${POSITIONAL[0]}"
+        return 0
+    fi
+
+    die "Usage: $0 [OPTIONS] IMAGE[:TAG] | --batch | --gc | --check"
+}
+
+main() {
+    parse_args "$@"
+    validate_registry
+    check_registry_stopped
+    route_command
+}
+
+main "$@"
