@@ -23,7 +23,7 @@ readonly WIDTH=90
 no_failures()    { [[ $TEST_HAD_FAILURE -eq 0 ]]; }
 all_passed()     { [[ $FAIL -eq 0 ]]; }
 all_detected()   { [[ $DETECTED -eq $EXPECTED ]]; }
-already_setup()  { [[ -f "$WORK_DIR/del.txt" ]]; }
+already_setup()  { [[ -f "$WORK_DIR/del_blobs.txt" ]]; }
 should_skip()    { [[ -n "$FILTER" && "$1" != *"$FILTER"* ]]; }
 
 show_help() {
@@ -163,9 +163,12 @@ init_test() {
 #   - Shared blobs across repos (shared_repos: app + app2)
 #   - layer_link does not protect (has_layerlink deleted despite layer_link)
 #   - revision does not protect (has_revision deleted despite revision)
-#   - Multi-arch kept: tag_index protects arch manifest layers (multi:latest)
+#   - Multi-arch kept: tag_index protects arch manifest layers AND manifest digests (multi:latest)
 #   - Multi-arch deleted: deletes manifest list + arch manifests (delmulti:latest)
 #   - Shared layer across architectures (arch_shared in amd64 + arm64)
+#   - Layer link for still-used layer is not deleted (kept_layer)
+#   - Layer link for deleted layer is removed (has_layerlink)
+#   - Revision for deleted tag is removed (m_app_v1)
 
 # refs.txt: digest, ref_type, repo, tag
 read -r -d '' REFS << 'EOF' || :
@@ -208,6 +211,9 @@ arch_shared	in_manifest	multi	latest
 arch_shared	in_manifest	delmulti	latest
 delmulti_amd64_layer	in_manifest	delmulti	latest
 delmulti_arm64_layer	in_manifest	delmulti	latest
+kept_layer	layer_link	app
+kept_layer	in_manifest	app	v2
+m_app_v1	revision	app
 EOF
 
 # delete: app:v1, org/app (full), obsolete (full), delmulti:latest (multi-arch)
@@ -225,7 +231,7 @@ EOF
 init_deletion() {
     printf '%s\n' "$REFS" > "$WORK_DIR/refs.txt"
     printf '%s\n' "$DELETE_SPEC" > "$WORK_DIR/spec.tsv"
-    find_blobs_to_delete "$WORK_DIR/spec.tsv" > "$WORK_DIR/del.txt"
+    find_deletions "$WORK_DIR/spec.tsv"
 }
 
 # Setup: run deletion logic once, tests check the result
@@ -234,8 +240,12 @@ setup_deletion() {
     init_deletion
 }
 
-deleted()   { setup_deletion; grep -q "^$1$" "$WORK_DIR/del.txt"; }
-preserved() { setup_deletion; ! grep -q "^$1$" "$WORK_DIR/del.txt"; }
+deleted()   { setup_deletion; grep -q "^$1$" "$WORK_DIR/del_blobs.txt"; }
+preserved() { setup_deletion; ! grep -q "^$1$" "$WORK_DIR/del_blobs.txt"; }
+
+layer_link_deleted()   { setup_deletion; grep -qP "^$1\t$2$" "$WORK_DIR/del_layers.txt"; }
+layer_link_preserved() { setup_deletion; ! grep -qP "^$1\t$2$" "$WORK_DIR/del_layers.txt"; }
+revision_deleted()     { setup_deletion; grep -qP "^$1\t$2$" "$WORK_DIR/del_revisions.txt"; }
 
 test_layer_link_is_metadata_not_live_reference() {
     # Blob has layer_link to repo, but only in_manifest to deleted tag
@@ -301,6 +311,35 @@ test_multiarch_tag_index_protects_arch_layers() {
     assert "arm64_layer_kept" preserved multi_arm64_layer
 }
 
+test_multiarch_tag_index_protects_manifest_digests() {
+    # tag_index refs protect the arch manifest blobs themselves, not just layers
+    # Removing tag_index from the condition would delete these — no other ref covers them
+    assert "amd64_manifest_kept" preserved m_multi_amd64
+    assert "arm64_manifest_kept" preserved m_multi_arm64
+}
+
+test_blob_referenced_only_by_kept_tag_is_preserved() {
+    # Fundamental invariant: a blob used by exactly one kept tag must survive
+    assert "blob_kept" preserved only_v2
+}
+
+test_layer_link_deleted_when_no_kept_manifest_uses_layer() {
+    # Layer link for has_layerlink: only manifest using it is app:v1 (deleted)
+    # The layer link entry must be removed from the repo
+    assert "layer_link_removed" layer_link_deleted has_layerlink app
+}
+
+test_layer_link_preserved_when_kept_manifest_uses_layer() {
+    # kept_layer is used by app:v2 (kept); its layer_link must not be removed
+    assert "layer_link_kept" layer_link_preserved kept_layer app
+}
+
+test_revision_deleted_when_all_pointing_tags_removed() {
+    # m_app_v1 revision: only tag pointing to it is app:v1 (deleted), no kept tag shares it
+    # Revision entry must be cleaned up
+    assert "revision_removed" revision_deleted m_app_v1 app
+}
+
 test_blob_shared_across_multiarch_images_kept() {
     # arch_shared is in both multi (kept) and delmulti (deleted)
     # Must survive because multi still needs it
@@ -337,14 +376,14 @@ run_check() {
 
     init_deletion
 
-    echo "shared_tags" >> "$WORK_DIR/del.txt"
+    echo "shared_tags" >> "$WORK_DIR/del_blobs.txt"
     check_mutation_detected "preserved_blob_wrongly_deleted" \
-        grep -q "^shared_tags$" "$WORK_DIR/del.txt"
+        grep -q "^shared_tags$" "$WORK_DIR/del_blobs.txt"
 
-    grep -v "^has_layerlink$" "$WORK_DIR/del.txt" > "$WORK_DIR/del2.txt"
-    mv "$WORK_DIR/del2.txt" "$WORK_DIR/del.txt"
+    grep -v "^has_layerlink$" "$WORK_DIR/del_blobs.txt" > "$WORK_DIR/del_blobs2.txt"
+    mv "$WORK_DIR/del_blobs2.txt" "$WORK_DIR/del_blobs.txt"
     check_mutation_detected "deleted_blob_missing" \
-        ! grep -q "^has_layerlink$" "$WORK_DIR/del.txt"
+        ! grep -q "^has_layerlink$" "$WORK_DIR/del_blobs.txt"
 
     echo
     printf '%s -f: %s%d/%d mutations detected%s\n' \

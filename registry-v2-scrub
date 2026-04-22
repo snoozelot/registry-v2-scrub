@@ -1509,348 +1509,123 @@ run_gc() {
 # Core logic: A blob is safe to delete if ALL its references are to deleted items.
 # If ANY reference is to a kept item, the blob must stay.
 #
-# We process refs.txt with awk to determine:
-#   1. Which repos have any kept tags (repo_has_kept_tags)
-#   2. For each blob, whether ALL its references are to deleted items
+# find_deletions reads spec and refs.txt once, writing:
+#   del_blobs.txt      — digest per line
+#   del_layers.txt     — DIGEST TAB REPO
+#   del_revisions.txt  — DIGEST TAB REPO
+#
+# Only tag-level refs (in_manifest, tag_current, tag_index) protect blobs.
+# Repo-level refs (layer_link, revision) are metadata — they do not protect.
 # ══════════════════════════════════════════════════════════════════════════════
 
-find_blobs_to_delete() {
+find_deletions() {
     local SPEC=$1
     local REFS
     REFS=$(refs_file_path)
 
-    awk -F'\t' '
-        # ══════════════════════════════════════════════════════════════════
-        # HELPERS: Multi-file navigation
-        # ══════════════════════════════════════════════════════════════════
+    local BLOBS_OUT=$WORK_DIR/del_blobs.txt
+    local LAYERS_OUT=$WORK_DIR/del_layers.txt
+    local REVISIONS_OUT=$WORK_DIR/del_revisions.txt
 
+    touch "$BLOBS_OUT" "$LAYERS_OUT" "$REVISIONS_OUT"
+
+    awk -F'\t' \
+        -v blobs_out="$BLOBS_OUT" \
+        -v layers_out="$LAYERS_OUT" \
+        -v revisions_out="$REVISIONS_OUT" '
         BEGIN { file_num = 0 }
         FNR == 1 { file_num++ }
 
-        function reading_deletion_spec() { return file_num == 1 }
-        function reading_refs_pass1() { return file_num == 2 }
-        function reading_refs_pass2() { return file_num == 3 }
+        function reading_spec() { return file_num == 1 }
 
         # ══════════════════════════════════════════════════════════════════
         # HELPERS: Deletion spec queries
         # ══════════════════════════════════════════════════════════════════
 
-        function spec_deletes_full_repo(spec_tag) {
-            return spec_tag == ""
-        }
+        function is_full_repo_delete(tag) { return tag == "" }
+        function repo_deleted(repo)       { return repo in full_delete }
+        function tag_deleted(repo, tag)   { return (repo, tag) in tag_delete }
 
-        function repo_marked_for_deletion(repo) {
-            return repo in full_delete
-        }
-
-        function tag_marked_for_deletion(repo, tag) {
-            return (repo, tag) in tag_delete
+        function ref_is_kept(repo, tag) {
+            return !repo_deleted(repo) && !tag_deleted(repo, tag)
         }
 
         # ══════════════════════════════════════════════════════════════════
-        # HELPERS: Reference classification
+        # PASS 1: Load deletion spec
         # ══════════════════════════════════════════════════════════════════
 
-        function ref_has_tag(tag) {
-            return tag != ""
-        }
-
-        function repo_has_kept_tags(repo) {
-            return repo in repos_with_kept_tags
-        }
-
-        function ref_should_be_kept(repo, tag) {
-            if (repo_marked_for_deletion(repo)) {
-                return 0
-            }
-
-            if (ref_has_tag(tag)) {
-                return !tag_marked_for_deletion(repo, tag)
-            }
-
-            return repo_has_kept_tags(repo)
-        }
-
-        # ══════════════════════════════════════════════════════════════════
-        # PASS 1: Load deletion specifications
-        # ══════════════════════════════════════════════════════════════════
-
-        reading_deletion_spec() {
-            repo = $1
-            tag = $2
-
-            if (spec_deletes_full_repo(tag)) {
-                full_delete[repo] = 1
+        reading_spec() {
+            if (is_full_repo_delete($2)) {
+                full_delete[$1] = 1
             } else {
-                tag_delete[repo, tag] = 1
+                tag_delete[$1, $2] = 1
             }
             next
         }
 
         # ══════════════════════════════════════════════════════════════════
-        # PASS 2: Identify repos with kept tags
-        # ══════════════════════════════════════════════════════════════════
-
-        reading_refs_pass1() {
-            repo = $3
-            tag = $4
-
-            if (ref_has_tag(tag) && ref_should_be_kept(repo, tag)) {
-                repos_with_kept_tags[repo] = 1
-            }
-            next
-        }
-
-        # ══════════════════════════════════════════════════════════════════
-        # PASS 3: Mark blobs as kept or deletable
-        #
-        # Only tag-level refs (in_manifest, tag_current, tag_index) protect blobs.
-        # Repo-level refs (layer_link, revision) are metadata, do not protect.
-        # ══════════════════════════════════════════════════════════════════
-
-        reading_refs_pass2() {
-            digest = $1
-            repo = $3
-            tag = $4
-
-            seen[digest] = 1
-
-            if (ref_has_tag(tag) && ref_should_be_kept(repo, tag)) {
-                kept[digest] = 1
-            }
-        }
-
-        # ══════════════════════════════════════════════════════════════════
-        # OUTPUT: Blobs safe to delete
-        # ══════════════════════════════════════════════════════════════════
-
-        END {
-            for (digest in seen) {
-                if (!(digest in kept)) {
-                    print digest
-                }
-            }
-        }
-    ' "$SPEC" "$REFS" "$REFS"
-}
-
-find_layer_links_to_delete() {
-    local SPEC=$1
-    local REFS
-    REFS=$(refs_file_path)
-
-    awk -F'\t' '
-        # ══════════════════════════════════════════════════════════════════
-        # HELPERS: File navigation
-        # ══════════════════════════════════════════════════════════════════
-
-        function reading_deletion_spec() {
-            return NR == FNR
-        }
-
-        # ══════════════════════════════════════════════════════════════════
-        # HELPERS: Deletion spec queries
-        # ══════════════════════════════════════════════════════════════════
-
-        function spec_deletes_full_repo(spec_tag) {
-            return spec_tag == ""
-        }
-
-        function repo_marked_for_deletion(repo) {
-            return repo in full_delete
-        }
-
-        function tag_marked_for_deletion(repo, tag) {
-            return (repo, tag) in tag_delete
-        }
-
-        # ══════════════════════════════════════════════════════════════════
-        # HELPERS: Reference classification
-        # ══════════════════════════════════════════════════════════════════
-
-        function is_layer_link(ref_type) {
-            return ref_type == "layer_link"
-        }
-
-        function is_manifest_content(ref_type) {
-            return ref_type == "in_manifest"
-        }
-
-        function layer_still_in_use(digest, repo) {
-            return (digest, repo) in kept_usage
-        }
-
-        function tag_should_be_kept(repo, tag) {
-            return !repo_marked_for_deletion(repo) && !tag_marked_for_deletion(repo, tag)
-        }
-
-        # ══════════════════════════════════════════════════════════════════
-        # PASS 1: Load deletion specifications
-        # ══════════════════════════════════════════════════════════════════
-
-        reading_deletion_spec() {
-            repo = $1
-            tag = $2
-
-            if (spec_deletes_full_repo(tag)) {
-                full_delete[repo] = 1
-            } else {
-                tag_delete[repo, tag] = 1
-            }
-            next
-        }
-
-        # ══════════════════════════════════════════════════════════════════
-        # PASS 2: Index layer links and their usage
+        # PASS 2: Collect all references
         # ══════════════════════════════════════════════════════════════════
 
         {
-            digest = $1
-            ref_type = $2
-            repo = $3
-            tag = $4
+            digest = $1; ref_type = $2; repo = $3; tag = $4
 
-            if (is_layer_link(ref_type)) {
-                links[digest, repo] = 1
+            blobs_seen[digest] = 1
+
+            if (tag != "" && ref_is_kept(repo, tag)) {
+                blobs_kept[digest] = 1
             }
 
-            if (is_manifest_content(ref_type)) {
-                if (tag_should_be_kept(repo, tag)) {
-                    kept_usage[digest, repo] = 1
-                }
+            if (ref_type == "layer_link") {
+                layer_links[digest, repo] = 1
             }
-        }
 
-        # ══════════════════════════════════════════════════════════════════
-        # OUTPUT: Layer links safe to delete
-        # ══════════════════════════════════════════════════════════════════
-
-        END {
-            for (link_key in links) {
-                split(link_key, parts, SUBSEP)
-                digest = parts[1]
-                repo = parts[2]
-
-                if (repo_marked_for_deletion(repo) || !layer_still_in_use(digest, repo)) {
-                    print digest "\t" repo
-                }
+            if (ref_type == "in_manifest" && tag != "" && ref_is_kept(repo, tag)) {
+                layer_kept[digest, repo] = 1
             }
-        }
-    ' "$SPEC" "$REFS"
-}
 
-find_revisions_to_delete() {
-    local SPEC=$1
-    local REFS
-    REFS=$(refs_file_path)
-
-    awk -F'\t' '
-        # ══════════════════════════════════════════════════════════════════
-        # HELPERS: File navigation
-        # ══════════════════════════════════════════════════════════════════
-
-        function reading_deletion_spec() {
-            return NR == FNR
-        }
-
-        # ══════════════════════════════════════════════════════════════════
-        # HELPERS: Deletion spec queries
-        # ══════════════════════════════════════════════════════════════════
-
-        function spec_deletes_full_repo(spec_tag) {
-            return spec_tag == ""
-        }
-
-        function repo_marked_for_deletion(repo) {
-            return repo in full_delete
-        }
-
-        function tag_marked_for_deletion(repo, tag) {
-            return (repo, tag) in tag_delete
-        }
-
-        # ══════════════════════════════════════════════════════════════════
-        # HELPERS: Reference classification
-        # ══════════════════════════════════════════════════════════════════
-
-        function is_revision(ref_type) {
-            return ref_type == "revision"
-        }
-
-        function is_tag_pointer(ref_type) {
-            return ref_type == "tag_current" || ref_type == "tag_index"
-        }
-
-        function manifest_has_kept_tag(digest) {
-            return digest in kept_tags
-        }
-
-        function revision_from_deleted_tag(digest, repo) {
-            return (digest, repo) in delete_revisions
-        }
-
-        function tag_should_be_kept(repo, tag) {
-            return !repo_marked_for_deletion(repo) && !tag_marked_for_deletion(repo, tag)
-        }
-
-        # ══════════════════════════════════════════════════════════════════
-        # PASS 1: Load deletion specifications
-        # ══════════════════════════════════════════════════════════════════
-
-        reading_deletion_spec() {
-            repo = $1
-            tag = $2
-
-            if (spec_deletes_full_repo(tag)) {
-                full_delete[repo] = 1
-            } else {
-                tag_delete[repo, tag] = 1
-            }
-            next
-        }
-
-        # ══════════════════════════════════════════════════════════════════
-        # PASS 2: Index revisions and their tag references
-        # ══════════════════════════════════════════════════════════════════
-
-        {
-            digest = $1
-            ref_type = $2
-            repo = $3
-            tag = $4
-
-            if (is_revision(ref_type)) {
+            if (ref_type == "revision") {
                 revisions[digest, repo] = 1
             }
 
-            if (is_tag_pointer(ref_type)) {
-                if (tag_marked_for_deletion(repo, tag)) {
-                    delete_revisions[digest, repo] = 1
+            if (ref_type == "tag_current" || ref_type == "tag_index") {
+                if (tag_deleted(repo, tag)) {
+                    rev_from_deleted[digest, repo] = 1
                 }
-
-                if (tag_should_be_kept(repo, tag)) {
-                    kept_tags[digest] = 1
+                if (ref_is_kept(repo, tag)) {
+                    manifest_kept[digest] = 1
                 }
             }
         }
 
         # ══════════════════════════════════════════════════════════════════
-        # OUTPUT: Revisions safe to delete
+        # OUTPUT: Safe deletions by category
         # ══════════════════════════════════════════════════════════════════
 
         END {
-            for (revision_key in revisions) {
-                split(revision_key, parts, SUBSEP)
-                digest = parts[1]
-                repo = parts[2]
+            for (digest in blobs_seen) {
+                if (!(digest in blobs_kept)) {
+                    print digest > blobs_out
+                }
+            }
 
-                if (repo_marked_for_deletion(repo)) {
-                    print digest "\t" repo
+            for (key in layer_links) {
+                split(key, p, SUBSEP)
+                d = p[1]; r = p[2]
+                if (repo_deleted(r) || !((d, r) in layer_kept)) {
+                    print d "\t" r > layers_out
+                }
+            }
+
+            for (key in revisions) {
+                split(key, p, SUBSEP)
+                d = p[1]; r = p[2]
+                if (repo_deleted(r)) {
+                    print d "\t" r > revisions_out
                     continue
                 }
-
-                if (revision_from_deleted_tag(digest, repo) && !manifest_has_kept_tag(digest)) {
-                    print digest "\t" repo
+                if ((d, r) in rev_from_deleted && !(d in manifest_kept)) {
+                    print d "\t" r > revisions_out
                 }
             }
         }
@@ -1867,23 +1642,9 @@ extract_tag_deletes() {
     grep $'\t.' "$SPEC" || true
 }
 
-delete_blobs() {
-    local SPEC=$1
-
-    find_blobs_to_delete "$SPEC" | blob_dir_paths | delete_paths "blobs"
-}
-
-delete_layer_links() {
-    local SPEC=$1
-
-    find_layer_links_to_delete "$SPEC" | layer_link_paths | delete_paths "layer links"
-}
-
-delete_revisions() {
-    local SPEC=$1
-
-    find_revisions_to_delete "$SPEC" | revision_paths | delete_paths "revisions"
-}
+delete_blobs()       { blob_dir_paths < "$WORK_DIR/del_blobs.txt"     | delete_paths "blobs"; }
+delete_layer_links() { layer_link_paths < "$WORK_DIR/del_layers.txt"  | delete_paths "layer links"; }
+delete_revisions()   { revision_paths < "$WORK_DIR/del_revisions.txt" | delete_paths "revisions"; }
 
 delete_tag_directories() {
     local SPEC=$1
@@ -1907,9 +1668,10 @@ run_delete() {
     N=$(wc -l < "$SPEC")
     info "Processing $N deletion(s)..."
 
-    delete_blobs "$SPEC"
-    delete_layer_links "$SPEC"
-    delete_revisions "$SPEC"
+    find_deletions "$SPEC"
+    delete_blobs
+    delete_layer_links
+    delete_revisions
     delete_tag_directories "$SPEC"
     delete_repo_directories "$SPEC"
     prune_empty_directories
