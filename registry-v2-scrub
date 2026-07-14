@@ -1487,6 +1487,8 @@ delete_orphaned_tag_index_directories() {
 }
 
 run_gc() {
+    is_dryrun || check_registry_stopped
+
     create_work_dir
     build_refs
 
@@ -1662,6 +1664,8 @@ run_delete() {
     local SPEC=$1
     local N
 
+    is_dryrun || check_registry_stopped
+
     create_work_dir
     build_refs
 
@@ -1815,7 +1819,6 @@ route_command() {
 main() {
     parse_args "$@"
     validate_registry
-    check_registry_stopped
     route_command
 }
 
