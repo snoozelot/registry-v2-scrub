@@ -302,6 +302,42 @@
 # Check mode lists affected image:tag pairs so you know what's broken.
 #
 # ══════════════════════════════════════════════════════════════════════════════
+# VERIFY MODE: TEST DELETION WITHOUT TOUCHING DATA
+# ══════════════════════════════════════════════════════════════════════════════
+#
+# --verify runs the same blob-computation logic as a real deletion but stops
+# before any filesystem operations. Instead of deleting, it checks whether
+# every kept image would remain intact.
+#
+# WHAT IT CHECKS:
+#   For each kept tag, does its manifest list any blob that would be deleted?
+#   Compares the in_manifest blob set of kept tags against find_deletions output.
+#
+#   Result: BROKEN (exit 1) or ALL KEPT INTACT (exit 0).
+#
+# WHAT IT DOES NOT CHECK:
+#   - Manifest JSON syntax/validity (corrupted manifests)
+#   - Blob existence on disk (missing blobs from disk corruption)
+#   - Tag link integrity (current/link pointing to nonexistent manifest)
+#   - Full reference chain (tag -> manifest -> every layer present)
+#   - Image pullability (for that, use --check)
+#
+# SCOPE: Guarantees that blobs already referenced by kept images stay.
+#        Does NOT guarantee the image was pullable before the deletion.
+#
+# HOW IT WORKS:
+#   1. Builds refs.txt (same as deletion)
+#   2. Parses deletion targets from --batch (stdin) or positional args
+#   3. Runs find_deletions to compute which blobs would be removed
+#   4. Checks every in_manifest blob of kept tags against the deletion list
+#
+# Keeping control:
+#   --keep-file FILE  Only check tags listed in FILE (one per line)
+#     Without it, checks every tag NOT in the deletion spec
+#
+# Zero side effects: reads only, no writes to the registry filesystem.
+#
+# ══════════════════════════════════════════════════════════════════════════════
 # PERFORMANCE OPTIMIZATIONS
 # ══════════════════════════════════════════════════════════════════════════════
 #
@@ -463,6 +499,8 @@ GC=false
 CHECK=false
 SAVE_REFS=""
 LOAD_REFS=""
+VERIFY=false
+KEEP_FILE=""
 
 WORK_DIR=""
 
@@ -493,6 +531,9 @@ is_verbose() { $VERBOSE; }
 is_batch()   { $BATCH; }
 is_gc()      { $GC; }
 is_check()   { $CHECK; }
+is_verify()  { $VERIFY; }
+
+keep_requested() { [[ -n "$KEEP_FILE" ]]; }
 
 workdir_exists() { [[ -n "$WORK_DIR" && -d "$WORK_DIR" ]]; }
 
@@ -1736,6 +1777,140 @@ run_single_delete() {
 }
 
 # ══════════════════════════════════════════════════════════════════════════════
+# VERIFY: COMPUTE DELETION + CHECK KEPT INTEGRITY
+# ══════════════════════════════════════════════════════════════════════════════
+#
+# Validates that deleting SPEC images does not break kept images.
+# Checks every in_manifest blob of kept tags is NOT in the deletion list.
+# If --keep-file is given, only checks those images; otherwise checks all tags
+# not mentioned in the deletion spec.
+
+run_verify() {
+    local DEL_SPEC=$WORK_DIR/spec.tsv
+    local DEL_LIST=$WORK_DIR/del_blobs.txt
+    local REFS_FILE
+
+    create_work_dir
+    build_refs
+
+    if is_batch; then
+        parse_image_spec >> "$DEL_SPEC"
+    else
+        for image in "${POSITIONAL[@]}"; do
+            echo "$image" | parse_image_spec >> "$DEL_SPEC"
+        done
+    fi
+
+    has_content "$DEL_SPEC" || die "No images specified for deletion"
+
+    find_deletions "$DEL_SPEC"
+
+    REFS_FILE=$(refs_file_path)
+
+    if keep_requested; then
+        local KEEP_SPEC=$WORK_DIR/keep-spec.tsv
+        while read -r line; do
+            echo "$line" | parse_image_spec >> "$KEEP_SPEC"
+        done < "$KEEP_FILE"
+        verify_kept_integrity "$DEL_LIST" "$REFS_FILE" "$KEEP_SPEC"
+    else
+        verify_all_kept_integrity "$DEL_LIST" "$REFS_FILE" "$DEL_SPEC"
+    fi
+}
+
+verify_kept_integrity() {
+    local DEL_LIST=$1 REFS_FILE=$2 KEEP_SPEC=$3
+
+    awk -v del="$DEL_LIST" \
+        -v spec="$KEEP_SPEC" '
+        function blob_will_be_deleted(digest) { return digest in todel }
+        function tag_is_kept(repo, tag)       { return (repo, tag) in keep_tags }
+
+        # ══════════════════════════════════════════════════════════════════
+        # PASS 1: Load inputs into lookup maps
+        # ══════════════════════════════════════════════════════════════════
+
+        BEGIN {
+            while ((getline d < del) > 0) todel[d] = 1
+            while ((getline s < spec) > 0) {
+                split(s, f, "\t")
+                keep_tags[f[1], (length(f) > 1) ? f[2] : ""] = 1
+            }
+            has_broken = 0
+        }
+
+        # ══════════════════════════════════════════════════════════════════
+        # PASS 2: Check each in_manifest ref of a kept tag against deletion
+        # ══════════════════════════════════════════════════════════════════
+
+        $2 == "in_manifest" && tag_is_kept($3, $4) && blob_will_be_deleted($1) {
+            print "BROKEN: " $3 ":" $4 " loses blob " $1
+            has_broken = 1
+        }
+
+        END {
+            if (has_broken) exit 1
+            print "ALL KEPT INTACT"
+        }
+    ' "$REFS_FILE"
+}
+
+verify_all_kept_integrity() {
+    local DEL_LIST=$1 REFS_FILE=$2 DEL_SPEC=$3
+
+    awk -v del="$DEL_LIST" \
+        -v spec="$DEL_SPEC" '
+        function blob_will_be_deleted(digest) { return digest in todel }
+        function repo_deleted(repo)           { return repo in full_delete }
+        function tag_deleted(repo, tag)       { return (repo, tag) in tag_delete }
+        function tag_is_kept(repo, tag) {
+            return !repo_deleted(repo) && !tag_deleted(repo, tag)
+        }
+
+        # ══════════════════════════════════════════════════════════════════
+        # PASS 1: Load deletion spec and deletion list
+        # ══════════════════════════════════════════════════════════════════
+
+        BEGIN {
+            while ((getline d < del) > 0) todel[d] = 1
+            while ((getline s < spec) > 0) {
+                split(s, f, "\t")
+                repo = f[1]
+                tag = (length(f) > 1) ? f[2] : ""
+                if (tag == "") full_delete[repo] = 1
+                else tag_delete[repo, tag] = 1
+            }
+            has_broken = 0
+        }
+
+        # ══════════════════════════════════════════════════════════════════
+        # PASS 2: Identify kept tags from tag_current refs
+        # ══════════════════════════════════════════════════════════════════
+
+        $2 == "tag_current" {
+            repo = $3; tag = $4
+            if (tag_is_kept(repo, tag)) {
+                kept_tags[repo, tag] = 1
+            }
+        }
+
+        # ══════════════════════════════════════════════════════════════════
+        # PASS 3: Check kept tags against deletion list
+        # ══════════════════════════════════════════════════════════════════
+
+        $2 == "in_manifest" && ($3, $4) in kept_tags && blob_will_be_deleted($1) {
+            print "BROKEN: " $3 ":" $4 " loses blob " $1
+            has_broken = 1
+        }
+
+        END {
+            if (has_broken) exit 1
+            print "ALL KEPT INTACT"
+        }
+    ' "$REFS_FILE" "$REFS_FILE"
+}
+
+# ══════════════════════════════════════════════════════════════════════════════
 # COMMAND LINE INTERFACE
 # ══════════════════════════════════════════════════════════════════════════════
 
@@ -1746,6 +1921,8 @@ Usage:
   registry-v2-scrub --batch       Read images from stdin
   registry-v2-scrub --gc          Garbage collect unreferenced data
   registry-v2-scrub --check       Health check registry
+  registry-v2-scrub --verify [--batch | IMAGE[:TAG] ...] [--keep-file FILE]
+                                  Verify deletion safety for kept images
 
 Options:
   -n, --dry-run        Show what would be deleted
@@ -1753,6 +1930,8 @@ Options:
   -b, --batch          Read images from stdin
   -g, --gc             Garbage collect orphaned data
   -c, --check          Health check (dangling/missing blobs)
+  --verify             Verify deletion won't break kept images
+  --keep-file FILE     File of images to keep (default: all non-deleted)
   --save-refs FILE     Save refs.txt for later reuse
   --load-refs FILE     Load refs.txt (skip slow scan)
   -h, --help           Show this help
@@ -1764,6 +1943,8 @@ Examples:
   registry-v2-scrub --gc --dry-run
   registry-v2-scrub --check --save-refs refs.txt
   registry-v2-scrub --gc --load-refs refs.txt
+  registry-v2-scrub --verify --batch --keep-file keep.txt < delete.txt
+  registry-v2-scrub --verify app:v1.0
 EOF
     exit 0
 }
@@ -1778,6 +1959,8 @@ parse_args() {
             -b|--batch)     BATCH=true; shift ;;
             -g|--gc)        GC=true; shift ;;
             -c|--check)     CHECK=true; shift ;;
+            --verify)       VERIFY=true; shift ;;
+            --keep-file)    require_arg "$1" "${2:-}"; KEEP_FILE=$2; shift 2 ;;
             --save-refs)    require_arg "$1" "${2:-}"; SAVE_REFS=$2; shift 2 ;;
             --load-refs)    require_arg "$1" "${2:-}"; LOAD_REFS=$2; shift 2 ;;
             -h|--help)      usage ;;
@@ -1790,6 +1973,11 @@ parse_args() {
 has_single_image() { [[ ${#POSITIONAL[@]} -eq 1 ]]; }
 
 route_command() {
+    if is_verify; then
+        run_verify
+        return 0
+    fi
+
     if is_check; then
         run_check
         return 0
@@ -1810,7 +1998,7 @@ route_command() {
         return 0
     fi
 
-    die "Usage: $0 [OPTIONS] IMAGE[:TAG] | --batch | --gc | --check"
+    die "Usage: $0 [OPTIONS] IMAGE[:TAG] | --batch | --gc | --check | --verify"
 }
 
 main() {

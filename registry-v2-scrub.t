@@ -354,6 +354,74 @@ test_parse_image_spec() {
     assert_eq "port_in_registry" $'app\tv1' "$(echo 'reg.io:5000/app:v1' | parse_image_spec)"
 }
 
+test_verify_all_kept_integrity_passes() {
+    init_deletion
+
+    local RESULT=0
+    verify_all_kept_integrity "$WORK_DIR/del_blobs.txt" "$WORK_DIR/refs.txt" "$WORK_DIR/spec.tsv" || RESULT=$?
+
+    assert_eq "verify_ok" 0 "$RESULT"
+}
+
+test_verify_all_kept_integrity_detects_broken() {
+    init_deletion
+
+    echo "layer_v10" >> "$WORK_DIR/del_blobs.txt"
+
+    local RESULT=0
+    verify_all_kept_integrity "$WORK_DIR/del_blobs.txt" "$WORK_DIR/refs.txt" "$WORK_DIR/spec.tsv" || RESULT=$?
+
+    assert_eq "verify_broken" 1 "$RESULT"
+}
+
+test_verify_kept_integrity_with_keep_file() {
+    init_deletion
+
+    printf '%s\n' 'app:v2' > "$WORK_DIR/keep.txt"
+    local KEEP_SPEC=$WORK_DIR/keep-spec.tsv
+    parse_image_spec < "$WORK_DIR/keep.txt" > "$KEEP_SPEC"
+
+    local RESULT=0
+    verify_kept_integrity "$WORK_DIR/del_blobs.txt" "$WORK_DIR/refs.txt" "$KEEP_SPEC" || RESULT=$?
+
+    assert_eq "verify_kept_ok" 0 "$RESULT"
+}
+
+test_verify_kept_integrity_detects_broken_with_keep_file() {
+    init_deletion
+
+    printf '%s\n' 'app:v2' > "$WORK_DIR/keep.txt"
+    local KEEP_SPEC=$WORK_DIR/keep-spec.tsv
+    parse_image_spec < "$WORK_DIR/keep.txt" > "$KEEP_SPEC"
+
+    echo "only_v2" >> "$WORK_DIR/del_blobs.txt"
+
+    local RESULT=0
+    verify_kept_integrity "$WORK_DIR/del_blobs.txt" "$WORK_DIR/refs.txt" "$KEEP_SPEC" || RESULT=$?
+
+    assert_eq "verify_kept_broken" 1 "$RESULT"
+}
+
+test_verify_reports_all_kept_intact_on_stdout() {
+    init_deletion
+
+    local OUTPUT
+    OUTPUT=$(verify_all_kept_integrity "$WORK_DIR/del_blobs.txt" "$WORK_DIR/refs.txt" "$WORK_DIR/spec.tsv")
+
+    assert_eq "verify_output" "ALL KEPT INTACT" "$OUTPUT"
+}
+
+test_verify_reports_broken_on_stdout() {
+    init_deletion
+    echo "layer_v10" >> "$WORK_DIR/del_blobs.txt"
+
+    local OUTPUT
+    OUTPUT=$(verify_all_kept_integrity "$WORK_DIR/del_blobs.txt" "$WORK_DIR/refs.txt" "$WORK_DIR/spec.tsv" 2>/dev/null) || true
+
+    grep -q "BROKEN" <<< "$OUTPUT"
+    assert_eq "verify_reports_broken" 0 $?
+}
+
 # ============================================================================
 # Self-Check: verify assertions detect failures
 # ============================================================================
@@ -371,7 +439,7 @@ check_mutation_detected() {
     fi
 }
 
-run_check() {
+run_selfcheck() {
     local DETECTED=0 EXPECTED=2
 
     init_deletion
@@ -415,7 +483,7 @@ main() {
         shift
     done
 
-    $CHECK && { run_check; return $?; }
+    $CHECK && { run_selfcheck; return $?; }
 
     while read -r NAME; do
         should_skip "$NAME" && continue
