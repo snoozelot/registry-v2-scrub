@@ -399,6 +399,47 @@
 #   uses them. Algorithm is conservative: "when in doubt, keep it."
 #
 # ══════════════════════════════════════════════════════════════════════════════
+# FULL WORKFLOW
+# ══════════════════════════════════════════════════════════════════════════════
+#
+# The safe way to clean out unused images from a Docker Registry:
+#
+#   # 0. Prepare: compute what to keep vs remove from k8s usage
+#   /usr/local/bin/registry-cleanup-prepare
+#   # Produces: images-keep.text   images-remove.text
+#
+#   # 1. Build reference graph (slow: scans whole filesystem, ~20min)
+#   registry-v2-scrub --verbose --check --save-refs refs.txt
+#
+#   # 2. Verify: check deletion won't break kept images
+#   registry-v2-scrub --verify --batch --load-refs refs.txt \
+#       --keep-file ./images-keep.txt < ./images-remove.txt
+#
+#   # 3. Preview batch deletion
+#   cat images-remove.text | registry-v2-scrub --verbose --batch \
+#       --load-refs refs.txt --dry-run
+#
+#   # 4. Actually delete (stop registry first unless --dry-run)
+#   systemctl stop docker-registry
+#   cat images-remove.text | registry-v2-scrub --verbose --batch \
+#       --load-refs refs.txt
+#
+#   # 5. Re-check for dangling/missing blobs after deletion
+#   registry-v2-scrub --verbose --check --load-refs refs.txt
+#
+#   # 6. Garbage collection (preview + actual)
+#   registry-v2-scrub --verbose --gc --load-refs refs.txt --dry-run
+#   registry-v2-scrub --verbose --gc --load-refs refs.txt
+#
+#   # 7. Native registry GC (reclaims blob storage from disk)
+#   podman exec -it registry /bin/sh
+#   export REGISTRY_DATA_DIR="/var/lib/registry/docker/registry/v2"
+#   /bin/registry garbage-collect /etc/docker/registry/config.yml \
+#       --delete-untagged=true
+#
+#   systemctl start docker-registry
+#
+# ══════════════════════════════════════════════════════════════════════════════
 # USAGE
 # ══════════════════════════════════════════════════════════════════════════════
 #
