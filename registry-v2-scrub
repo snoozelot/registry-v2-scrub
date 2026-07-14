@@ -1591,9 +1591,6 @@ find_deletions() {
             }
 
             if (ref_type == "tag_current" || ref_type == "tag_index") {
-                if (tag_deleted(repo, tag)) {
-                    rev_from_deleted[digest, repo] = 1
-                }
                 if (ref_is_kept(repo, tag)) {
                     manifest_kept[digest] = 1
                 }
@@ -1626,7 +1623,7 @@ find_deletions() {
                     print d "\t" r > revisions_out
                     continue
                 }
-                if ((d, r) in rev_from_deleted && !(d in manifest_kept)) {
+                if (!(d in manifest_kept)) {
                     print d "\t" r > revisions_out
                 }
             }
