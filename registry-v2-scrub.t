@@ -430,8 +430,18 @@ test_verify_reports_broken_on_stdout() {
 check_mutation_detected() {
     local NAME=$1
     shift
+    local NEGATE=false
 
-    if "$@" 2>/dev/null; then
+    [[ "$1" == "!" ]] && { NEGATE=true; shift; }
+
+    local RESULT=0
+    "$@" 2>/dev/null || RESULT=$?
+
+    if $NEGATE; then
+        [[ $RESULT -ne 0 ]] && RESULT=0 || RESULT=1
+    fi
+
+    if [[ $RESULT -eq 0 ]]; then
         DETECTED=$((DETECTED + 1))
         log_result "check/$NAME" " OK " "$GREEN"
     else
